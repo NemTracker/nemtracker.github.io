@@ -14,8 +14,8 @@
 //     over those rows;
 //   - COLLAPSE is the value at the parent row (a total of the row's lowest group), COLLAPSEALL
 //     at the axis's grand total; ISATLEVEL, whether the row is not a total of a column's group.
-import * as ir from '../ir.js?v=d517372';
-import { semantic, unsupported } from '../errors.js?v=d517372';
+import * as ir from '../ir.js?v=558f6b3';
+import { semantic, unsupported } from '../errors.js?v=558f6b3';
 
 const lc = s => String(s).toLowerCase();
 const word = (a, set) => a?.k === 'name' && set.includes(a.name.toUpperCase());
