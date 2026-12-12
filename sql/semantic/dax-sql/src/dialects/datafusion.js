@@ -8,7 +8,7 @@
 // - generate_series is a table (its rows' column `value`); a series whose bounds are a row's
 //   reads them by scalar subqueries (no LATERAL).
 // - A sum of floating-point values as a DECIMAL's (the same at each read of its CTE); MEDIAN is median.
-import { PostgresDialect } from './postgres.js?v=75c3011';
+import { PostgresDialect } from './postgres.js?v=07d9d58';
 
 const UNITS = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 const unit = u => UNITS[String(u).replace(/'/g, '').toLowerCase()] ?? String(u).replace(/'/g, '').toUpperCase();

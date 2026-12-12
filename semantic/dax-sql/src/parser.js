@@ -16,8 +16,8 @@
 //   { kind:'measure'|'column', table, name, e } | { kind:'var'|'table', name, e }
 // and a table WITH VISUAL SHAPE (a visual calculation's) also has
 //   shape: { axes: [{ name, groups: [{ cols, total }], order: [{ col, desc }] }], densify }
-import { lex } from './lexer.js?v=75c3011';
-import { syntax, unsupported } from './errors.js?v=75c3011';
+import { lex } from './lexer.js?v=07d9d58';
+import { syntax, unsupported } from './errors.js?v=07d9d58';
 
 // Words that cannot be a bare name. (ASC and DESC can: they are arguments of TOPN, RANKX.)
 const KEYWORDS = new Set(['VAR', 'RETURN', 'EVALUATE', 'DEFINE', 'MEASURE', 'ORDER', 'BY', 'IN', 'NOT', 'START']);
