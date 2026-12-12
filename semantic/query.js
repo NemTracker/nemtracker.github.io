@@ -48,8 +48,8 @@
 // front_end/fabric_app/vertipaq) gets the query's DAX as it is: no views, no SQL.
 // =============================================================================
 
-import { createCompiler } from './dax-sql/index.js?v=d11e88e';
-import { ossieToTmsl, ossieToModel } from './formats/ossie.js?v=d11e88e';
+import { createCompiler } from './dax-sql/src/index.js?v=c27ce8f';
+import { ossieToTmsl, ossieToModel } from './dax-sql/formats/ossie.js?v=c27ce8f';
 
 // The model, fetched next to this file, with this file's ?v= (the Fabric build's cache-buster).
 const OSSIE = await (await fetch(new URL('./ossie.json' + new URL(import.meta.url).search, import.meta.url))).json();
