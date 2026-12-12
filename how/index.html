@@ -367,10 +367,10 @@
   </dialog>
 
 <script type="module">
-import { createDataSource } from '../storage/data.js?v=3295985';
-import { connect, createQueries } from '../frontend/queries.js?v=3295985';
-import { perf } from '../frontend/perflog.js?v=3295985';
-import { renderModel } from '../frontend/model.js?v=3295985';
+import { createDataSource } from '../storage/data.js?v=d70b23d';
+import { connect, createQueries } from '../frontend/queries.js?v=d70b23d';
+import { perf } from '../frontend/perflog.js?v=d70b23d';
+import { renderModel } from '../frontend/model.js?v=d70b23d';
 
 const $ = id => document.getElementById(id);
 const esc = t => String(t ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);

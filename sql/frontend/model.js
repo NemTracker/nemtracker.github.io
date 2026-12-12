@@ -11,8 +11,8 @@
 // renderModel() when it is shown; it is built once.
 // =============================================================================
 
-import { modelLayout, MODEL_CARD } from './draw.js?v=3295985';
-import { ossieToTmsl } from '../semantic/dax-sql/formats/ossie.js?v=3295985';
+import { modelLayout, MODEL_CARD } from './draw.js?v=d70b23d';
+import { ossieToTmsl } from '../semantic/dax-sql/formats/ossie.js?v=d70b23d';
 
 const SVG = 'http://www.w3.org/2000/svg';
 let _built = null;
