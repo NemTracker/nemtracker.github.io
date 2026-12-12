@@ -3,11 +3,11 @@
 // is: in the SELECT over its relation, or in a subquery correlated to it. The plan's scalars are
 // standard (passes/standard.js: DAX's rules for blanks are in the plan already); each is written
 // through the dialect's methods. No rewrite: the SQL says what the plan says.
-import * as P from './plan.js?v=d62e25c';
-import { isCondOp } from './plan.js?v=d62e25c';
-import { isNum, qualifiedName } from './ir.js?v=d62e25c';
-import { free, refsOf } from './passes/decorrelate.js?v=d62e25c';
-import { DaxError } from './errors.js?v=d62e25c';
+import * as P from './plan.js?v=4c12f52';
+import { isCondOp } from './plan.js?v=4c12f52';
+import { isNum, qualifiedName } from './ir.js?v=4c12f52';
+import { free, refsOf } from './passes/decorrelate.js?v=4c12f52';
+import { DaxError } from './errors.js?v=4c12f52';
 
 const EMPTY = new Map();
 const MANY = 'A table of multiple values was supplied where a single value was expected.';

@@ -4,7 +4,7 @@
 // last digit, and a value fail to equal itself. A comparison whose two sides both read such sums
 // has them added exactly (as decimals, the same in any order: an aggregate's extra.exact, which
 // each dialect writes). One that compares a sum with a constant is left as it is.
-import { kids, scalarsOf } from './decorrelate.js?v=d62e25c';
+import { kids, scalarsOf } from './decorrelate.js?v=4c12f52';
 
 const COMPARE = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'key']);
 const FLOAT = new Set(['sum', 'avg']);
