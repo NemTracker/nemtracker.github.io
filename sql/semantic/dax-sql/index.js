@@ -23,23 +23,23 @@
 //   roles          the names of the model's roles to query as (row-level security): every
 //                  table's rows are those some role keeps
 //   params         the values of query parameters (@name), by name
-import { Model } from './model.js?v=f8d21f2';
-import { Compiler } from './compiler.js?v=f8d21f2';
-import { Emitter } from './emit.js?v=f8d21f2';
-import { parseExpression } from './parser.js?v=f8d21f2';
-import { DuckDBDialect } from './dialects/duckdb.js?v=f8d21f2';
-import { Dialect } from './dialects/base.js?v=f8d21f2';
-import { newRow } from './ir.js?v=f8d21f2';
-import { DaxError, semantic } from './errors.js?v=f8d21f2';
-import { Ctx } from './context.js?v=f8d21f2';
-import { SqlTranslator, isSql, printDaxQuery, modelRelations } from './sql.js?v=f8d21f2';
+import { Model } from './model.js?v=88d813a';
+import { Compiler } from './compiler.js?v=88d813a';
+import { Emitter } from './emit.js?v=88d813a';
+import { parseExpression } from './parser.js?v=88d813a';
+import { DuckDBDialect } from './dialects/duckdb.js?v=88d813a';
+import { Dialect } from './dialects/base.js?v=88d813a';
+import { newRow } from './ir.js?v=88d813a';
+import { DaxError, semantic } from './errors.js?v=88d813a';
+import { Ctx } from './context.js?v=88d813a';
+import { SqlTranslator, isSql, printDaxQuery, modelRelations } from './sql.js?v=88d813a';
 
-export { DaxError } from './errors.js?v=f8d21f2';
-export { Dialect } from './dialects/base.js?v=f8d21f2';
-export { DuckDBDialect } from './dialects/duckdb.js?v=f8d21f2';
-export { parseQuery, parseExpression } from './parser.js?v=f8d21f2';
-export { parseSql, modelRelations } from './sql.js?v=f8d21f2';
-export { Model } from './model.js?v=f8d21f2';
+export { DaxError } from './errors.js?v=88d813a';
+export { Dialect } from './dialects/base.js?v=88d813a';
+export { DuckDBDialect } from './dialects/duckdb.js?v=88d813a';
+export { parseQuery, parseExpression } from './parser.js?v=88d813a';
+export { parseSql, modelRelations } from './sql.js?v=88d813a';
+export { Model } from './model.js?v=88d813a';
 
 const DIALECTS = { duckdb: () => new DuckDBDialect() };
 

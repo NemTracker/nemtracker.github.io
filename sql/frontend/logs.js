@@ -10,7 +10,7 @@
 // render per animation frame).
 // =============================================================================
 
-import { perf, BUILD } from './perflog.js?v=f8d21f2';
+import { perf, BUILD } from './perflog.js?v=88d813a';
 
 const _pageStart = performance.timeOrigin;
 let _logsFrame = 0;
