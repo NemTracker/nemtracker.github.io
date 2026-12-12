@@ -24,7 +24,7 @@
 // folder of the site, sql/, and reads the site's files, one folder up.
 // =============================================================================
 
-import { createModel } from '../semantic/query.js?v=319d11f';
+import { createModel } from '../semantic/query.js?v=fe63ffe';
 
 export const connect = data => createModel({ ...data, init: () => data.init({ base: '../' }) });
 
