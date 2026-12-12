@@ -3,12 +3,12 @@
 //   TABLE      functions that return a table
 //   MODIFIERS  what a function means as a filter argument of CALCULATE when that is not a
 //              filter (ALL removes filters, USERELATIONSHIP changes a relationship)
-import * as scalarFns from './scalar.js?v=c27ce8f';
-import * as aggregateFns from './aggregate.js?v=c27ce8f';
-import * as tableFns from './table.js?v=c27ce8f';
-import * as timeFns from './time.js?v=c27ce8f';
-import * as windowFns from './window.js?v=c27ce8f';
-import * as visualFns from './visual.js?v=c27ce8f';
+import * as scalarFns from './scalar.js?v=60294fb';
+import * as aggregateFns from './aggregate.js?v=60294fb';
+import * as tableFns from './table.js?v=60294fb';
+import * as timeFns from './time.js?v=60294fb';
+import * as windowFns from './window.js?v=60294fb';
+import * as visualFns from './visual.js?v=60294fb';
 
 export const SCALAR = new Map(Object.entries({ ...scalarFns.scalar, ...aggregateFns.scalar, ...timeFns.scalar, ...windowFns.scalar, ...visualFns.scalar }));
 export const TABLE = new Map(Object.entries({ ...tableFns.table, ...timeFns.table, ...windowFns.table }));

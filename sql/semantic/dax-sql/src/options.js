@@ -1,7 +1,7 @@
 // The public API's options, checked (DESIGN.md, Contract): a key the call does not take, or a
 // value of the wrong kind, is an INPUT error naming it and what is taken. An option undefined or
 // null is not checked: the call reads it as before (null, a view's tablesFrom: none).
-import { DaxError } from './errors.js?v=c27ce8f';
+import { DaxError } from './errors.js?v=60294fb';
 
 const fn = v => typeof v === 'function';
 const bool = v => typeof v === 'boolean';

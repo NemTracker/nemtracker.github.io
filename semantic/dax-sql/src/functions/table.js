@@ -1,10 +1,10 @@
 // Table functions, the CALCULATE modifiers (ALL and its kind, USERELATIONSHIP, CROSSFILTER),
 // and SUMMARIZECOLUMNS.
-import * as ir from '../ir.js?v=c27ce8f';
-import { rowsTable } from '../ir.js?v=c27ce8f';
-import { Ctx } from '../context.js?v=c27ce8f';
-import { semantic, unsupported } from '../errors.js?v=c27ce8f';
-import { isDesc, filtersTable } from './aggregate.js?v=c27ce8f';
+import * as ir from '../ir.js?v=60294fb';
+import { rowsTable } from '../ir.js?v=60294fb';
+import { Ctx } from '../context.js?v=60294fb';
+import { semantic, unsupported } from '../errors.js?v=60294fb';
+import { isDesc, filtersTable } from './aggregate.js?v=60294fb';
 
 const lc = s => String(s).toLowerCase();
 const isModelTableName = (c, ast, env) => ast.k === 'name' && !env.vars.has(lc(ast.name)) && !env.queryTables.has(lc(ast.name)) && c.model.hasTable(ast.name);
