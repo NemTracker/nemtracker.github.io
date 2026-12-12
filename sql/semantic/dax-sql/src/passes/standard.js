@@ -6,11 +6,11 @@
 // functions (text.js: a number or a date as text, COMBINEVALUES, SUBSTITUTE's instance, text as
 // a date, UNICODE); FORMAT is a named function of the plan's that each dialect writes
 // (format_number, format_date).
-import * as P from '../plan.js?v=3de4f0a';
-import { semantic, unsupported } from '../errors.js?v=3de4f0a';
-import { mapKids, mapScalars } from './decorrelate.js?v=3de4f0a';
-import { clone } from './clone.js?v=3de4f0a';
-import { definitions, refsIn } from './text.js?v=3de4f0a';
+import * as P from '../plan.js?v=01a7707';
+import { semantic, unsupported } from '../errors.js?v=01a7707';
+import { mapKids, mapScalars } from './decorrelate.js?v=01a7707';
+import { clone } from './clone.js?v=01a7707';
+import { definitions, refsIn } from './text.js?v=01a7707';
 
 // A value a definition reads more than once (text.js): bound, a column of a projection below the
 // relation whose scalars read it (one projection for each depth of them); where no relation is
