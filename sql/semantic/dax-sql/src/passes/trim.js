@@ -3,7 +3,7 @@
 // trailingSpaces option, index.js; trailingSpacesCheck writes the statement that finds them): each
 // scan of their table becomes a projection of it with those columns trimmed. Run after the passes
 // (they see the scan) and before the plan is written as Substrait (every dialect's SQL reads it).
-import * as P from '../plan.js?v=77a4677';
+import * as P from '../plan.js?v=f794154';
 
 // The option as a test of a model column, memoized for one compilation.
 export function paddedOf(options) {
