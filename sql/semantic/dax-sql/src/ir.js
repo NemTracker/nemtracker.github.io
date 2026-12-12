@@ -38,7 +38,7 @@
 //   paths    { key, parent }         a row per row of a parent-child table, over all its rows:
 //                                    its key and PATH(key, parent), 32 levels at most
 
-import { semantic } from './errors.js?v=ba13c54';
+import { semantic } from './errors.js?v=f7fa85e';
 
 let nextId = 1;
 export const newRow = (cols, kind = 'table', extra = {}) => ({ id: nextId++, cols, kind, ...extra });

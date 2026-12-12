@@ -13,9 +13,9 @@
 // S' must be row-wise: σ, π, an inner apply or join to other rows, a definition's read. A join,
 // not the EXISTS of S's own extension: DuckDB does not unnest that one under a group's apply
 // (8d84576, past 120 s at SF1); and not every column (the semijoins pass's): a DISTINCT of the fact.
-import * as P from '../plan.js?v=ba13c54';
-import { mapKids, mapScalars, subst, conjuncts, made, refsOf, existsOf, free } from './decorrelate.js?v=ba13c54';
-import { clone } from './clone.js?v=ba13c54';
+import * as P from '../plan.js?v=f7fa85e';
+import { mapKids, mapScalars, subst, conjuncts, made, refsOf, existsOf, free } from './decorrelate.js?v=f7fa85e';
+import { clone } from './clone.js?v=f7fa85e';
 
 export function ownRows(root) {
   const memo = new Map();
