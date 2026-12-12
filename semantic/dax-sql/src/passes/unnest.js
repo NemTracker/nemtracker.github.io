@@ -14,9 +14,9 @@
 // An apply inside R (a measure of a row of a row) is pushed into its left and unnested there,
 // its D carrying the columns of every level above: an apply is unnested once, from the top, and
 // no apply is left.
-import * as P from '../plan.js?v=6333cf1';
-import { mapKids, mapScalars, subst, refsOf, conjuncts, free } from './decorrelate.js?v=6333cf1';
-import { clone } from './clone.js?v=6333cf1';
+import * as P from '../plan.js?v=b40de1d';
+import { mapKids, mapScalars, subst, refsOf, conjuncts, free } from './decorrelate.js?v=b40de1d';
+import { clone } from './clone.js?v=b40de1d';
 
 export function unnest(root) {
   const u = new Unnest();
