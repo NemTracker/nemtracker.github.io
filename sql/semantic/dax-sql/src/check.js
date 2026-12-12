@@ -12,7 +12,7 @@
 //   - a union reads columns of each branch, as many as it has; a definition's use reads its
 //     columns; a definition reads only those before it, and is numbered 1.. in order;
 //   - final (after the passes): no DAX operator or function is left in a scalar.
-import { kids, scalarsOf } from './passes/decorrelate.js?v=767cbf0';
+import { kids, scalarsOf } from './passes/decorrelate.js?v=319d11f';
 
 const SCALARS_OF_EXPR = x => (x.k === 'op' || x.k === 'fn' || x.k === 'pop') ? x.a ?? []
   : x.k === 'case' ? [...(x.w ?? []).flat(), x.e] : [];
