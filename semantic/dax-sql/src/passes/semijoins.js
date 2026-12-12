@@ -8,8 +8,8 @@
 // each row of S once. Unnested by an engine, the EXISTS is a semi join of S's rows for each value
 // of the rows around them, every one of S's rows crossed with those values first: on rows that a
 // TREATAS of many columns matches (the SQL front end's AGG over a join), a product of millions.
-import * as P from '../plan.js?v=d70b23d';
-import { mapKids, mapScalars, conjuncts, refsOf, free } from './decorrelate.js?v=d70b23d';
+import * as P from '../plan.js?v=84dcba2';
+import { mapKids, mapScalars, conjuncts, refsOf, free } from './decorrelate.js?v=84dcba2';
 
 export function semijoins(root) {
   const S = x => {
