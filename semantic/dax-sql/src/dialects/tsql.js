@@ -2,9 +2,9 @@
 // boolean type, no NULLS FIRST/LAST, no FILTER on an aggregate, no LIMIT, no LATERAL (APPLY), no
 // recursive CTE, and no aggregate over a subquery; but QUALIFY, ||, double-quoted names, MEDIAN,
 // PERCENTILE_CONT as an aggregate and FORMAT, which SQL Server lacks in part.
-import { Dialect } from './base.js?v=07d9d58';
-import { unsupported, semantic } from '../errors.js?v=07d9d58';
-import { formatNumber, formatDate } from './tsql-format.js?v=07d9d58';
+import { Dialect } from './base.js?v=0199a01';
+import { unsupported, semantic } from '../errors.js?v=0199a01';
+import { formatNumber, formatDate } from './tsql-format.js?v=0199a01';
 
 const UNIT_SQL = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 // Text compared exactly whatever the database's collation (EXACT, FIND, SUBSTITUTE).
