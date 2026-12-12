@@ -8,9 +8,9 @@
 // engine, a semi join on x over x's values, not one on x and c for each of L's rows (a mark join of
 // every row of a fact table for a constant). What reads nothing of C any more no longer applies it
 // (prune).
-import * as P from '../plan.js?v=b0907e0';
-import { mapKids, mapScalars, free, subst } from './decorrelate.js?v=b0907e0';
-import { clone } from './clone.js?v=b0907e0';
+import * as P from '../plan.js?v=3de4f0a';
+import { mapKids, mapScalars, free, subst } from './decorrelate.js?v=3de4f0a';
+import { clone } from './clone.js?v=3de4f0a';
 
 // A relation of one row (a grouping of no key, or one under a π) that reads nothing from outside.
 const closedOne = r => ((r.k === 'aggregate' && !r.keys.length) || (r.k === 'project' && closedOne(r.src))) && !free(r).size;
