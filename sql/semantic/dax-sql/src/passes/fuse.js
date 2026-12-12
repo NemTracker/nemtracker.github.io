@@ -6,8 +6,8 @@
 //
 // where R and R' are the same relation (the same operators over the same tables, up to their
 // columns' ids): one γ_key aggs₁ aggs₂(R) instead, read by both.
-import * as P from '../plan.js?v=e15b628';
-import { kids, scalarsOf, mapKids } from './decorrelate.js?v=e15b628';
+import * as P from '../plan.js?v=3295985';
+import { kids, scalarsOf, mapKids } from './decorrelate.js?v=3295985';
 
 export function fuse(root) {
   for (const d of root.defs ?? []) d.rel = F(d.rel);
