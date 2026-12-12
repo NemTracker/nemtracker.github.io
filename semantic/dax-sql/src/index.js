@@ -41,40 +41,40 @@
 //                  some role keeps (row-level security), and what every role hides is no name
 //                  (object-level security)
 //   params         the values of query parameters (@name), by name
-import { Model } from './model.js?v=60294fb';
-import { Compiler } from './compiler.js?v=60294fb';
-import { parseExpression } from './parser.js?v=60294fb';
-import { DuckDBDialect } from './dialects/duckdb.js?v=60294fb';
-import { TSqlDialect } from './dialects/tsql.js?v=60294fb';
-import { PolarsDialect } from './dialects/polars.js?v=60294fb';
-import { DataFusionDialect } from './dialects/datafusion.js?v=60294fb';
-import { Dialect } from './dialects/base.js?v=60294fb';
-import { newRow } from './ir.js?v=60294fb';
-import { DaxError, semantic, unsupported } from './errors.js?v=60294fb';
-import { Ctx } from './context.js?v=60294fb';
-import { SqlTranslator, isSql, isSqlQuery, printDaxQuery, modelRelations, spliceStatement, numberMarkers } from './sql.js?v=60294fb';
-import { Lowerer } from './lower.js?v=60294fb';
-import { PlanSql } from './plan-sql.js?v=60294fb';
-import { toSubstrait } from './substrait.js?v=60294fb';
-import { readSubstrait } from './substrait-read.js?v=60294fb';
-import { standard } from './passes/standard.js?v=60294fb';
-import { fuseApplies } from './passes/fuse-applies.js?v=60294fb';
-import { semijoins } from './passes/semijoins.js?v=60294fb';
-import { closed } from './passes/closed.js?v=60294fb';
-import { share } from './passes/share.js?v=60294fb';
-import { inline } from './passes/inline.js?v=60294fb';
-import { prune } from './passes/prune.js?v=60294fb';
-import { renames } from './passes/renames.js?v=60294fb';
-import { exact } from './passes/exact.js?v=60294fb';
-import { unnest } from './passes/unnest.js?v=60294fb';
-import { fuse } from './passes/fuse.js?v=60294fb';
-import { joins } from './passes/joins.js?v=60294fb';
-import { outer } from './passes/outer.js?v=60294fb';
-import { trimScans, paddedOf } from './passes/trim.js?v=60294fb';
-import { ownRows } from './passes/own-rows.js?v=60294fb';
-import * as P from './plan.js?v=60294fb';
-import { kids, scalarsOf } from './passes/decorrelate.js?v=60294fb';
-import { pipe, checked } from './check.js?v=60294fb';
+import { Model } from './model.js?v=d62e25c';
+import { Compiler } from './compiler.js?v=d62e25c';
+import { parseExpression } from './parser.js?v=d62e25c';
+import { DuckDBDialect } from './dialects/duckdb.js?v=d62e25c';
+import { TSqlDialect } from './dialects/tsql.js?v=d62e25c';
+import { PolarsDialect } from './dialects/polars.js?v=d62e25c';
+import { DataFusionDialect } from './dialects/datafusion.js?v=d62e25c';
+import { Dialect } from './dialects/base.js?v=d62e25c';
+import { newRow } from './ir.js?v=d62e25c';
+import { DaxError, semantic, unsupported } from './errors.js?v=d62e25c';
+import { Ctx } from './context.js?v=d62e25c';
+import { SqlTranslator, isSql, isSqlQuery, printDaxQuery, modelRelations, spliceStatement, numberMarkers } from './sql.js?v=d62e25c';
+import { Lowerer } from './lower.js?v=d62e25c';
+import { PlanSql } from './plan-sql.js?v=d62e25c';
+import { toSubstrait } from './substrait.js?v=d62e25c';
+import { readSubstrait } from './substrait-read.js?v=d62e25c';
+import { standard } from './passes/standard.js?v=d62e25c';
+import { fuseApplies } from './passes/fuse-applies.js?v=d62e25c';
+import { semijoins } from './passes/semijoins.js?v=d62e25c';
+import { closed } from './passes/closed.js?v=d62e25c';
+import { share } from './passes/share.js?v=d62e25c';
+import { inline } from './passes/inline.js?v=d62e25c';
+import { prune } from './passes/prune.js?v=d62e25c';
+import { renames } from './passes/renames.js?v=d62e25c';
+import { exact } from './passes/exact.js?v=d62e25c';
+import { unnest } from './passes/unnest.js?v=d62e25c';
+import { fuse } from './passes/fuse.js?v=d62e25c';
+import { joins } from './passes/joins.js?v=d62e25c';
+import { outer } from './passes/outer.js?v=d62e25c';
+import { trimScans, paddedOf } from './passes/trim.js?v=d62e25c';
+import { ownRows } from './passes/own-rows.js?v=d62e25c';
+import * as P from './plan.js?v=d62e25c';
+import { kids, scalarsOf } from './passes/decorrelate.js?v=d62e25c';
+import { pipe, checked } from './check.js?v=d62e25c';
 // The correlated plan: the plan before decorrelation, its scalars standard, its measures fused,
 // a subtree held more than once one definition.
 // A plan's size: its operators and its scalars' nodes, its definitions' once each.
@@ -97,23 +97,23 @@ const correlated = pipe([['ownRows', ownRows], ['fuseApplies', fuseApplies], ['s
 const unnested = pipe([['ownRows', ownRows], ['fuseApplies', fuseApplies], ['standard', standard], ['exact', exact], ['unnest', unnest], ['joins', joins], ['fuse', fuse], ['outer', outer], ['share', share], ['inline', inline], ['renames', renames], ['prune', prune]]);
 // The plan read back from Substrait, checked as any pass's (DAXSQL_CHECK).
 const readBack = checked('the Substrait read back', x => x, { final: true });
-import { explain as drawPlan } from './explain.js?v=60294fb';
-import { optimize } from './passes/index.js?v=60294fb';
-import { checkOptions, input as inputError, COMPILER, PLAN, SUBSTRAIT, FACTS_CHECK } from './options.js?v=60294fb';
+import { explain as drawPlan } from './explain.js?v=d62e25c';
+import { optimize } from './passes/index.js?v=d62e25c';
+import { checkOptions, input as inputError, COMPILER, PLAN, SUBSTRAIT, FACTS_CHECK } from './options.js?v=d62e25c';
 
-export { DaxError } from './errors.js?v=60294fb';
-export { Dialect } from './dialects/base.js?v=60294fb';
-export { DuckDBDialect } from './dialects/duckdb.js?v=60294fb';
-export { TSqlDialect } from './dialects/tsql.js?v=60294fb';
-export { PolarsDialect } from './dialects/polars.js?v=60294fb';
-export { DataFusionDialect } from './dialects/datafusion.js?v=60294fb';
-export { parseQuery, parseExpression } from './parser.js?v=60294fb';
-export { parseSql, modelRelations, nameParts } from './sql.js?v=60294fb';
+export { DaxError } from './errors.js?v=d62e25c';
+export { Dialect } from './dialects/base.js?v=d62e25c';
+export { DuckDBDialect } from './dialects/duckdb.js?v=d62e25c';
+export { TSqlDialect } from './dialects/tsql.js?v=d62e25c';
+export { PolarsDialect } from './dialects/polars.js?v=d62e25c';
+export { DataFusionDialect } from './dialects/datafusion.js?v=d62e25c';
+export { parseQuery, parseExpression } from './parser.js?v=d62e25c';
+export { parseSql, modelRelations, nameParts } from './sql.js?v=d62e25c';
 
 // Semantic views (views.js): models named in SQL, and CREATE / DROP / SHOW SEMANTIC VIEW.
-import { makeViews } from './views.js?v=60294fb';
+import { makeViews } from './views.js?v=d62e25c';
 export const createViews = options => makeViews(createCompiler, options);
-export { Model } from './model.js?v=60294fb';
+export { Model } from './model.js?v=d62e25c';
 
 const DIALECTS = { duckdb: () => new DuckDBDialect(), tsql: () => new TSqlDialect(), polars: () => new PolarsDialect(), datafusion: () => new DataFusionDialect() };
 

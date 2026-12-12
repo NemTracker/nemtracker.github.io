@@ -1,8 +1,8 @@
 // A copy of a relation under columns of its own (the plan's ids are each one relation's): every
 // column made inside it is a new one; a column it reads from outside, a definition it reads,
 // and the model's objects stay the same.
-import { newCol } from '../plan.js?v=60294fb';
-import { free } from './decorrelate.js?v=60294fb';
+import { newCol } from '../plan.js?v=d62e25c';
+import { free } from './decorrelate.js?v=d62e25c';
 
 const KEEP = new Set(['lineage', 'table', 'def']);
 

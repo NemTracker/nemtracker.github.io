@@ -11,7 +11,7 @@
 // a chart. The host passes in how to run a query and how to draw (createExplorer's `ctx`).
 // =============================================================================
 
-import { formatValue, shade, extent, stackedGrids, shiftDate, elapsed } from './draw.js?v=60294fb';
+import { formatValue, shade, extent, stackedGrids, shiftDate, elapsed } from './draw.js?v=d62e25c';
 
 const CAP = 5000;             // rows asked for at most
 const SERIES_CAP = 24;        // series a chart draws at most
@@ -25,7 +25,7 @@ const SHELVES = [['rows', 'Rows'], ['cols', 'Columns'], ['values', 'Values'], ['
 const EMPTY = () => ({ rows: [], cols: [], values: [], filters: [], mark: 'auto', totals: true, sort: 'fields' });
 
 // =============================================================================
-// The model's fields, the query, the pivot: no DOM (tested in scripts/parity/repo.test.mjs)
+// The model's fields, the query, the pivot: no DOM (tested in front_end/parity/repo.test.mjs)
 // =============================================================================
 
 // Tables with their visible columns and measures, dimensions first (a dimension is a table a

@@ -2,7 +2,7 @@
 // views.js — the tables of the attached files as views
 // =============================================================================
 // A table is a table of the lakehouse, copied into the files as it is
-// (scripts/cache_catalog.py): whole in `dim` or `agg`, or split by date over `today` (the
+// (front_end/clients/github_pages_duckdb/scripts/cache_catalog.py): whole in `dim` or `agg`, or split by date over `today` (the
 // newest days, refreshed every hour) and the half-year files. v_<table> is that table
 // over what is attached; where two files hold a day, `today` has it. A split table that is
 // also whole in `agg` has its older days read from there.

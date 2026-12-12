@@ -13,7 +13,7 @@
 //   storage         ../storage/data.js         the lakehouse or warehouse connection
 //
 // The model is the repo's semantic_model/ossie.yaml, in Apache Ossie, its measures in DAX:
-// the model Power BI runs in Direct Lake is written from it (scripts/ossie_to_bim.mjs), and
+// the model Power BI runs in Direct Lake is written from it (semantic_model/scripts/ossie_to_bim.mjs), and
 // nothing in it is written for this compiler. The builds put it next to this file as
 // ossie.json, and dax-sql's reader (formats/ossie.js) gives the compiler its model object and
 // this file the TMSL it stands for.
@@ -30,7 +30,7 @@
 //                  Its columns keep the engine's types (a DATE, a DECIMAL): how a value
 //                  reaches JavaScript is the data source's and the page's reader's to say,
 //                  not the compiler's.
-// It is checked against the model itself: scripts/parity runs the page's queries through
+// It is checked against the model itself: front_end/parity runs the page's queries through
 // both and compares the rows (deploy_model.yml).
 //
 // createModel(data) wraps a data source (../storage/data.js, wrapped by ../storage/views.js)
@@ -45,11 +45,11 @@
 // chosen. There is one compiler: a SELECT over the model is the same SQL whether a chart, the
 // pivot or the box sends it.
 // A data source whose engine speaks DAX (`engine: 'dax'`: the deployed semantic model, in
-// front_end/fabric_app/vertipaq) gets the query's DAX as it is: no views, no SQL.
+// front_end/clients/fabric_apps/powerbi_vertipaq) gets the query's DAX as it is: no views, no SQL.
 // =============================================================================
 
-import { createCompiler } from './dax-sql/src/index.js?v=60294fb';
-import { ossieToTmsl, ossieToModel } from './dax-sql/formats/ossie.js?v=60294fb';
+import { createCompiler } from './dax-sql/src/index.js?v=d62e25c';
+import { ossieToTmsl, ossieToModel } from './dax-sql/formats/ossie.js?v=d62e25c';
 
 // The model, fetched next to this file, with this file's ?v= (the Fabric build's cache-buster).
 const OSSIE = await (await fetch(new URL('./ossie.json' + new URL(import.meta.url).search, import.meta.url))).json();

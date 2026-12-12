@@ -3,7 +3,7 @@
 // =============================================================================
 // The GitHub Pages version. The files sit next to the page in data/ and are downloaded whole
 // into OPFS; GitHub caps a file at 100 MB, hence the half-year split of the 5-minute history:
-// They are the tables of the semantic model, copied as they are (scripts/cache_catalog.py):
+// They are the tables of the semantic model, copied as they are (front_end/clients/github_pages_duckdb/scripts/cache_catalog.py):
 //   mart_dim.duckdb            as `dim`          the dimensions
 //   mart_today.duckdb          as `today`        the 5-minute tables, the newest 14 days
 //   mart_agg.duckdb            as `agg`          the per-day and per-month tables: attachAgg(), after
@@ -12,19 +12,19 @@
 //                                                the half-years a 5-minute range needs
 // The page knows none of this: it reads a view per table, v_<table>, which views.js builds
 // over the attached databases after every attach (they are found in the engine's catalog).
-// This file, history.js and views.js are GitHub Pages' alone (front_end/github/, staged
-// into the page's storage/, front_end/page/). Every other host has its own data.js with the same members
-// (front_end/fabric_app/<engine>/site/storage/).
+// This file, history.js and views.js are GitHub Pages' alone (front_end/clients/github_pages_duckdb/storage/, staged
+// into the shared dashboard's storage/, front_end/shared/). Every other host has its own data.js with the same members
+// (front_end/clients/fabric_apps/<app>/site/storage/).
 //
 // DOM-free: progress is reported through the injected `onStatus` callback, and what is
 // fetched, attached and run is timed in perflog.js, for the Logs tab.
 // =============================================================================
 
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev129.0/+esm";
-import { periodsForRange, attachCached } from "./history.js?v=60294fb";
-import { withViews } from "./views.js?v=60294fb";
-import { serialQueue } from "./queue.js?v=60294fb";
-import { perf, HTTP_TRACE_SHIM } from "../frontend/perflog.js?v=60294fb";
+import { periodsForRange, attachCached } from "./history.js?v=d62e25c";
+import { withViews } from "./views.js?v=d62e25c";
+import { serialQueue } from "./queue.js?v=d62e25c";
+import { perf, HTTP_TRACE_SHIM } from "../frontend/perflog.js?v=d62e25c";
 
 // timeZone: the session's, which CURRENT_DATE follows; the page's to say (none: DuckDB's own).
 export function createDataSource({ onStatus = () => {}, timeZone = null } = {}) {
