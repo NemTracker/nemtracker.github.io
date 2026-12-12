@@ -12,9 +12,9 @@
 // its expanded table (joined from the scan's table through the relationships, or read off
 // the foreign key when the relationship relies on referential integrity), and the filters
 // that reach it over bidirectional or many-to-many relationships, as semi-joins.
-import * as ir from './ir.js?v=de1cd87';
-import { Ctx, narrow, EMPTY_CTX as EMPTY } from './context.js?v=de1cd87';
-import { semantic } from './errors.js?v=de1cd87';
+import * as ir from './ir.js?v=f8d21f2';
+import { Ctx, narrow, EMPTY_CTX as EMPTY } from './context.js?v=f8d21f2';
+import { semantic } from './errors.js?v=f8d21f2';
 
 const lc = s => String(s).toLowerCase();
 
