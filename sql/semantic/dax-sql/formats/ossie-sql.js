@@ -21,7 +21,7 @@
 // a double in DAX whatever its operands, hence CAST(.. AS DOUBLE). The way back reads that
 // subset as it is written, and the plain forms other tools write (COUNT(*), a / b, a + b), and
 // in a dataset's metric a column of its source, source.column, as the field that is that column.
-import { parseExpression } from '../src/parser.js?v=4c12f52';
+import { parseExpression } from '../src/parser.js?v=ba13c54';
 
 // SQL's reserved words that are also likely column names; such a name is quoted.
 const RESERVED = new Set(`ALL AND ANY AS ASC AT BETWEEN BY CASE CAST CHECK COLUMN CREATE CROSS CURRENT
