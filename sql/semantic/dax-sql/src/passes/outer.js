@@ -6,8 +6,8 @@
 // - An inner join of a cross join X × Y with G, on conditions between X and G and between Y and
 //   G: (X ⋈ G) ⋈ Y, each side matched on its own keys (the groups of two tables' columns
 //   crossed, then matched to the measures' grouping: the cross product never made).
-import * as P from '../plan.js?v=01a7707';
-import { mapKids } from './decorrelate.js?v=01a7707';
+import * as P from '../plan.js?v=528aa95';
+import { mapKids } from './decorrelate.js?v=528aa95';
 
 export function outer(root) {
   const O = r => {
