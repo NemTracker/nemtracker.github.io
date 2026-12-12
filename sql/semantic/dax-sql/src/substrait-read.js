@@ -10,8 +10,8 @@
 //
 //   readSubstrait(plan, model, { columns, castOutput }) -> the plan's output relation
 //     columns     the query's columns ({ type }), for castOutput given by type (lower.js)
-import * as P from './plan.js?v=32118d7';
-import { URN, OPS, FNS, AGGS, WINDOWS, kindOf } from './substrait.js?v=32118d7';
+import * as P from './plan.js?v=b0907e0';
+import { URN, OPS, FNS, AGGS, WINDOWS, kindOf } from './substrait.js?v=b0907e0';
 
 const FAMILY = Object.fromEntries(Object.entries(URN).map(([f, u]) => [u, f]));
 const key = (f, n) => `${f}:${n}`;
