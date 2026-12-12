@@ -11,8 +11,8 @@
 // renderModel() when it is shown; it is built once.
 // =============================================================================
 
-import { modelLayout, MODEL_CARD } from './draw.js?v=20c06cb';
-import { ossieToTmsl } from '../semantic/formats/ossie.js?v=20c06cb';
+import { modelLayout, MODEL_CARD } from './draw.js?v=d11e88e';
+import { ossieToTmsl } from '../semantic/formats/ossie.js?v=d11e88e';
 
 const SVG = 'http://www.w3.org/2000/svg';
 let _built = null;
