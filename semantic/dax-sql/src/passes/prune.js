@@ -3,7 +3,7 @@
 // aggregates nobody reads; a definition keeps what any of its readers needs. The rows do not
 // change: a distinct keeps all its columns (fewer would make fewer rows), a grouping all its keys,
 // and a relation of no column keeps one (SQL has no SELECT of none).
-import { free } from './decorrelate.js?v=fe63ffe';
+import { free } from './decorrelate.js?v=32118d7';
 
 export function prune(root) {
   const needs = new Map();   // definition -> the columns of its relation its readers need
