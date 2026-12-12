@@ -15,14 +15,14 @@
 // ALL and the other modifiers, then the filters, each replacing what the context said about
 // its columns unless it is KEEPFILTERS); a measure is its expression under CALCULATE; an
 // aggregate is a scan of its table under the ctx of where it stands.
-import { parseExpression, parseQuery } from './parser.js?v=dcd28f7';
-import { DaxError, semantic, unsupported } from './errors.js?v=dcd28f7';
-import { Ctx, EMPTY_CTX, narrow } from './context.js?v=dcd28f7';
-import { isDateKey } from './model.js?v=dcd28f7';
-import * as ir from './ir.js?v=dcd28f7';
-import { dateLit, rowsTable } from './ir.js?v=dcd28f7';
-import { SCALAR, TABLE, MODIFIERS } from './functions/index.js?v=dcd28f7';
-import { visualTable } from './functions/visual.js?v=dcd28f7';
+import { parseExpression, parseQuery } from './parser.js?v=de1cd87';
+import { DaxError, semantic, unsupported } from './errors.js?v=de1cd87';
+import { Ctx, EMPTY_CTX, narrow } from './context.js?v=de1cd87';
+import { isDateKey } from './model.js?v=de1cd87';
+import * as ir from './ir.js?v=de1cd87';
+import { dateLit, rowsTable } from './ir.js?v=de1cd87';
+import { SCALAR, TABLE, MODIFIERS } from './functions/index.js?v=de1cd87';
+import { visualTable } from './functions/visual.js?v=de1cd87';
 
 const lc = s => String(s).toLowerCase();
 // A column a table function named Table[Column] (ir.qualifiedName), named so.
