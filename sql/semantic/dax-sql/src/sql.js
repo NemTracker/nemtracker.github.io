@@ -24,7 +24,7 @@
 // A parameter marker (?, $1, $name) is a value the engine binds when it runs the SQL: written
 // back in its place ($n for the n-th ?, so that it can be written more than once), of the type
 // of what it is compared with (x = ?, x IN (?, ?), x BETWEEN ? AND ?), or CAST(? AS type)'s.
-import { DaxError } from './errors.js?v=16c036d';
+import { DaxError } from './errors.js?v=0f26709';
 
 const lc = s => String(s).toLowerCase();
 const sqlSyntax = (msg, pos, src) => new DaxError(`SQL syntax: ${msg}`, { code: 'SYNTAX', pos, src });
