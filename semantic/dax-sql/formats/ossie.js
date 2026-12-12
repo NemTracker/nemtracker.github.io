@@ -25,9 +25,9 @@
 // full (tmslToOssie's `source`, a catalog's name such as lakehouse.schema.table): then
 // that name says where the data is, and the partition and the expression it read are not kept.
 // Back, such a source is the partition's schema (all of it but the table) and entity.
-import { tmslToModel } from './tmsl.js?v=f7fa85e';
-import { DaxError } from '../src/errors.js?v=f7fa85e';
-import { measureSql, columnSql, parseDax, metricDax, fieldDax, sourceColumnOf, dialectSourceOf, sqlName } from './ossie-sql.js?v=f7fa85e';
+import { tmslToModel } from './tmsl.js?v=1d76839';
+import { DaxError } from '../src/errors.js?v=1d76839';
+import { measureSql, columnSql, parseDax, metricDax, fieldDax, sourceColumnOf, dialectSourceOf, sqlName } from './ossie-sql.js?v=1d76839';
 
 const VERSION = '0.3.0.dev0';
 // The versions a document may say: the spec's (what tmslToOssie writes) and the draft before it
