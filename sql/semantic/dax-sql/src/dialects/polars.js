@@ -16,9 +16,9 @@
 //   date column so): a Polars DATE takes no time of day (a fraction of a day added, FORMAT's
 //   hours: "`nanosecond` operation not supported for dtype `date`").
 // What each is for, on the Polars it runs on: conformance/engines/dax-sql-polars/repros.py.
-import { PostgresDialect } from './postgres.js?v=bfcc30f';
-import { generalNumber } from './postgres-format.js?v=bfcc30f';
-import { unsupported } from '../errors.js?v=bfcc30f';
+import { PostgresDialect } from './postgres.js?v=00a50b9';
+import { generalNumber } from './postgres-format.js?v=00a50b9';
+import { unsupported } from '../errors.js?v=00a50b9';
 
 // A whole number (64 bits: Polars computes a CASE's branches no row takes too).
 const int = v => `CAST(round(CAST(${v} AS NUMERIC)) AS BIGINT)`;
