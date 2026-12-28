@@ -1,17 +1,17 @@
 // The optimizer: passes over the query plan, each giving a plan that means the same, run for
 // every engine.
-import { decorrelate } from './decorrelate.js?v=a717e28';
-import { ownRows } from './own-rows.js?v=a717e28';
-import { fuse } from './fuse.js?v=a717e28';
-import { joins } from './joins.js?v=a717e28';
-import { standard } from './standard.js?v=a717e28';
-import { outer } from './outer.js?v=a717e28';
-import { exact } from './exact.js?v=a717e28';
-import { share } from './share.js?v=a717e28';
-import { inline } from './inline.js?v=a717e28';
-import { renames } from './renames.js?v=a717e28';
-import { prune } from './prune.js?v=a717e28';
-import { pipe } from '../check.js?v=a717e28';
+import { decorrelate } from './decorrelate.js?v=865c03c';
+import { ownRows } from './own-rows.js?v=865c03c';
+import { fuse } from './fuse.js?v=865c03c';
+import { joins } from './joins.js?v=865c03c';
+import { standard } from './standard.js?v=865c03c';
+import { outer } from './outer.js?v=865c03c';
+import { exact } from './exact.js?v=865c03c';
+import { share } from './share.js?v=865c03c';
+import { inline } from './inline.js?v=865c03c';
+import { renames } from './renames.js?v=865c03c';
+import { prune } from './prune.js?v=865c03c';
+import { pipe } from '../check.js?v=865c03c';
 
 export const PASSES = [ownRows, decorrelate, fuse, joins, standard, outer, exact, share, inline, renames, prune];
 
