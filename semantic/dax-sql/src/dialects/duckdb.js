@@ -1,15 +1,6 @@
 // DuckDB (1.1 and later; tested on 1.5).
-import { Dialect } from './base.js?v=66bf66a';
-import { mathSQL } from './duckdb-math.js?v=66bf66a';
-import { serializeSQL } from './duckdb-serialize.js?v=66bf66a';
-import { financialSQL } from './duckdb-financial.js?v=66bf66a';
-import { statisticalSQL } from './duckdb-statistical.js?v=66bf66a';
-
-// ASCII's symbols (not the space, hyphen, apostrophe or underscore, which word sorting places),
-// by code point, and as ICU orders them (en_US).
-const SYMBOLS = '!"#$%&()*+,./:;<=>?@[\\]^`{|}~';
-const ICU_SYMBOLS = ',;:!?."()[]{}@*/\\&#%`^+<=>|~$';
-import { formatNumber, formatDate, generalNumber, generalDate, dateSerial, serialDate } from './duckdb-format.js?v=66bf66a';
+import { Dialect } from './base.js?v=ef9d612';
+import { formatNumber, formatDate, generalNumber, generalDate, dateSerial, serialDate } from './duckdb-format.js?v=ef9d612';
 
 const UNIT_SQL = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 
@@ -18,107 +9,15 @@ const g15 = v => `CAST(printf('%.15g', CAST(${v} AS DOUBLE)) AS DOUBLE)`;
 // The forms of a date as text, after ISO's (strptime takes a month or a day of one digit).
 const EN_US_DATES = ['%m/%d/%Y', '%m/%d/%Y %I:%M:%S %p', '%m/%d/%Y %I:%M %p', '%m/%d/%Y %H:%M:%S', '%m/%d/%Y %H:%M',
   '%B %d, %Y', '%b %d, %Y', '%B %d, %Y %I:%M:%S %p', '%B %d, %Y %I:%M %p', '%B %d, %Y %H:%M:%S', '%B %d, %Y %H:%M',
-  '%B %d %Y', '%b %d %Y', '%d %B %Y', '%d %b %Y', '%B %Y', '%b %Y', '%d-%B-%Y', '%d-%b-%Y', '%Y/%m/%d', '%Y/%m/%d %H:%M:%S', '%Y/%m/%d %H:%M', '%Y-%m-%d'];
-// Text as a date and time (`v`): M/D/YY in this century (DuckDB's cast reads 3/5/24 as the year
-// 3), a time alone on 1899-12-30 (Power BI: DATEVALUE("12:30")), ISO, then as en-US writes one.
-const enUsDate = (last, v = 'dax_d') => `CASE WHEN regexp_full_match(${v}, '[0-9]{1,2}/[0-9]{1,2}/[0-9]{2}') THEN try_strptime(${v}, '%m/%d/%y')
-  WHEN regexp_full_match(${v}, '[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?') THEN TIMESTAMP '1899-12-30'
-  ELSE COALESCE(TRY_CAST(${v} AS TIMESTAMP), try_strptime(${v}, [${EN_US_DATES.map(f => `'${f}'`).join(', ')}])${last}) END`;
-// Safe to repeat inline instead of allocating a per-row [body FOR x IN [v]][1] list wrapper:
-// DuckDB 2.0 CSEs repeated flat expressions without list allocation overhead.
-const safeInline = s => s.length <= 160 && !/\b(random|SELECT)\b/i.test(s);
+  '%d %B %Y', '%d %b %Y', '%B %Y', '%b %Y'];
 
 export class DuckDBDialect extends Dialect {
-  // DuckDB orders no window by a volatile expression, and error() is one (blind20261205-0019:
-  // TOPN by a currency value, its overflow check): such a key is computed below the window.
-  windowKeyBelow(sql) { return /\berror\(/.test(sql); }
   name = 'duckdb';
   // The plan's defined functions DuckDB has its own of (FORMAT's, UNICODE: unicode()).
-  nativeFns = new Set(['format_number', 'format_date', 'dax_format_number', 'dax_format_date', 'unicode', 'exact', 'parse_datetime']);
-  // The financial functions (duckdb-financial.js).
-  financialFns = true;
-  // Reserve MATERIALIZED for chained, >=3-use, or multi-read large-fact CTEs (>= 250k rows);
-  // leave 2-read small leaf CTEs un-fenced so DuckDB 2.0 can push filters and projections across them.
+  nativeFns = new Set(['format_number', 'format_date', 'unicode']);
   materialized = 'MATERIALIZED ';
-  materializeCte(_d, { totalReads, cteReads, readsCte, scansLarge, expensiveLeaf }) {
-    return cteReads >= 2 || (totalReads >= 2 && (readsCte || scansLarge || expensiveLeaf)) || totalReads >= 3;
-  }
 
   type(t) { return t === 'double' ? 'DOUBLE' : super.type(t); }
-  // A double to a whole number half away from zero, as DAX converts one (CONVERT(2.5, INTEGER)
-  // is 3, of -0.5 -1): DuckDB's cast takes a half to the even number.
-  cast(sql, t, from) { return t === 'int' && from === 'double' ? `CAST(round(${sql}) AS BIGINT)` : super.cast(sql, t); }
-  // A number with a fraction as a DOUBLE (0.1e0): DuckDB reads 0.1 as a DECIMAL, its sums exact
-  // (0.1 + 0.2 = 0.3, which DAX's doubles are not). A whole one too (-1e0): DuckDB reads -1 as an
-  // INTEGER, and [Value] * 0 * -1.0 a whole 0, not DAX's -0 (adv-ty-negative-zero-aggregate-probe).
-  literal(v, t) {
-    if (typeof v === 'number' && t === 'double' && Number.isFinite(v) && !Object.is(v, -0)) { const s = this.num(v); return /e/i.test(s) ? s : `${s}e0`; }
-    return super.literal(v, t);
-  }
-  // A value of any kind is a VARIANT: it stays one among values of other kinds.
-  variantType = true;
-  // Text's MIN and MAX in its order: the value at the least or greatest sort key, the key of each
-  // distinct text, not of each row (an ICU key is costly: SELECTEDVALUE of a status keyed 1.9 million
-  // customer_demographics rows at TPC-DS SF1, a second; its 5 texts 7 ms). A blank is no text here.
-  textMinMax(fn, x, key, e, keyOf) {
-    if (!keyOf) return `arg_${fn}(${x}, ${key})`;
-    return `list_${fn}([{'k': ${keyOf('dax_u')}, 'v': dax_u} FOR dax_u IN list(DISTINCT ${x}) IF dax_u IS NOT NULL]).v`;
-  }
-  // The first side of a text equality that is no column or constant, read as text.
-  comparedText(sql) { return `CAST(${sql} AS VARCHAR)`; }
-  standard(name, a, nodes, t, scalar) {
-    const [x, y] = a;
-    switch (name) {
-      case 'dax_variant': return `CAST(${x} AS VARIANT)`;
-      // A VARIANT's number or text, by the kind it holds.
-      case 'variant_number': return nodes[0]?.t === 'variant' ? `CASE WHEN regexp_matches(variant_typeof(${x}), '^(U?INT|HUGEINT|UHUGEINT|FLOAT|DOUBLE|DECIMAL)') THEN CAST(${x} AS DOUBLE) END` : undefined;
-      case 'variant_text': return nodes[0]?.t === 'variant' ? `CASE WHEN variant_typeof(${x}) = 'VARCHAR' THEN CAST(${x} AS VARCHAR) END` : undefined;
-      // Whole-number division.
-      case 'idiv': return `(${x} // ${y})`;
-      // The last day of a month (EOMONTH, the end of a period: the month's start, q months on, a day
-      // back) as last_day, which DuckDB pushes below a join as a condition on the column (the month
-      // ends of SAMEPERIODLASTYEAR: 1.2 million rows tested after a join, 39 thousand so).
-      case 'add_days': {
-        const [m, k] = nodes, call = (v, n) => v?.k === 'pop' && v.op === 'call' && v.name === n;
-        if (k?.k === 'lit' && k.v === -1 && call(m, 'add_months') && call(m.a[0], 'date_trunc_month')) {
-          const p = scalar(m.a[0].a[0]), q = m.a[1];
-          return q.k === 'lit' && q.v === 1 ? `last_day(${p})` : `last_day(${p} + to_months(CAST(round(${scalar(q)}) - 1 AS INTEGER)))`;
-        }
-      }
-    }
-  }
-  textSortKey(sql, culture) {
-    // ASCII's symbols in their code points' order, as Power BI sorts them (" leading", "#tag",
-    // "$5", "(x)", "@at", "~t": adv-ty-sort-text-punctuation): each as the symbol ICU ranks in
-    // its place (ICU's own order: , ; : ! ? . " ( ...).
-    // A text's first 4,096 characters keyed, the rest after as it is: the order of texts that
-    // differ in their first 4,096 is the key's; a key of a 32,764-character text computed at each
-    // comparison is what made RANKX of long texts slow (adv-fe-data-long-text-sort-and-rank).
-    const raw = `CAST(${sql} AS VARCHAR)`;
-    const locale = this.str(culture.replaceAll('-', '_')), text = `translate(lower(left(${raw}, 4096)), ${this.str(SYMBOLS)}, ${this.str(ICU_SYMBOLS)})`;
-    const rest = `CASE WHEN strlen(${raw}) > 4096 THEN '01' || lower(substr(${raw}, 4097)) ELSE '' END`;
-    // Word sorting ignores hyphens and apostrophes at the primary level. Prefer the
-    // unpunctuated spelling on ties, then distinguish the original spellings.
-    // (The text and its word computed once, bound: they are read four times.)
-    return `[[icu_sort_key(dax_w, ${locale}) || '00' || CASE WHEN dax_w = dax_k THEN '0' ELSE '1' END || icu_sort_key(dax_k, ${locale}) FOR dax_w IN [translate(dax_k, '-''', '')]][1] FOR dax_k IN [${text}]][1] || ${rest}`;
-  }
-  // Text with its letters of ASCII upper case, the others as they are (upper() raises them all);
-  // a constant's raised here.
-  // (Text of ASCII alone, as many bytes as characters, by upper(): translate() takes 350 ns a row,
-  // a second over TPC-DS SF1's store sales. A long expression, written once, by translate().)
-  asciiUpper(sql, v) {
-    if (typeof v === 'string') return this.str(v.replace(/[a-z]+/g, m => m.toUpperCase()));
-    const t = `translate(${sql}, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')`;
-    return sql.length > 160 ? t : `CASE WHEN strlen(${sql}) = length(${sql}) THEN upper(${sql}) ELSE ${t} END`;
-  }
-  // Text grouped as Power BI compares it (DISTINCT and GROUP BY of text a query makes), and a
-  // group's first spelling.
-  valuesList = true;
-  foldText(sql) { return this.asciiUpper(`CAST(${sql} AS VARCHAR)`); }
-  firstOf(sql, order) { return `first(${sql} ORDER BY ${order})`; }
-  distinctOn(on, cols, inner, order) { return `SELECT DISTINCT ON (${on.join(', ')}) ${cols.join(', ')} FROM (${inner}) AS dax_d ORDER BY ${on.join(', ')}, ${order}`; }
-  // A comparison with a NaN operand: true for <>, else false (IEEE's, Power BI's).
-  nanCompare(cmp, xs, ne) { return `(CASE WHEN ${xs.map(v => `isnan(${v})`).join(' OR ')} THEN ${ne ? 'TRUE' : 'FALSE'} ELSE ${cmp} END)`; }
   // A parameter as DuckDB binds one ($1, $name), cast to its type: whatever is bound, the SQL
   // reads it as the value it is compared with.
   param(v, t) { return this.cast(v, t === 'date' ? 'datetime' : t); }
@@ -126,16 +25,12 @@ export class DuckDBDialect extends Dialect {
 
   // / divides as DOUBLE already.
   div(a, b) { return `(${a} / ${b})`; }
-  // DAX's runtime error, typed: DuckDB's error() is a NULL constant to its planner, which folds
-  // error(..) * 2 to NULL without raising it (patterns blind20261207x47749403849-0052: "Total" * 2
-  // was blank, Power BI's error).
-  err(msg, t) { return this.type(t) ? `CAST(error(${msg}) AS ${this.type(t)})` : `error(${msg})`; }
 
   // As DAX converts: 3.0 as "3", 0.1 + 0.2 as "0.3" (15 digits), 1E+20; a date as 1/5/2024, with
   // the time when it is not midnight; TRUE as "TRUE".
   text(sql, t) {
     if (t === 'double' || t === 'decimal') return generalNumber(sql, t);
-    if (t === 'datetime' || t === 'date') return safeInline(sql) ? `(${generalDate(sql)})` : `[${generalDate('dax_tv')} FOR dax_tv IN [${sql}]][1]`;
+    if (t === 'datetime' || t === 'date') return `[${generalDate('dax_tv')} FOR dax_tv IN [${sql}]][1]`;
     return super.text(sql, t);
   }
 
@@ -143,21 +38,10 @@ export class DuckDBDialect extends Dialect {
     if (t === 'datetime') return `(SELECT CAST(unnest(generate_series(CAST(${start} AS TIMESTAMP), CAST(${end} AS TIMESTAMP), INTERVAL (${step}) DAY)) AS DATE) AS v)`;
     if (t === 'int') return `(SELECT unnest(generate_series(${start}, ${end}, ${step})) AS v)`;
     // A step with a fraction: start + step * i.
-    return `(SELECT ${start} + ${step} * i AS v FROM range(0, CAST(floor((${end} - (${start})) / (${step})) AS BIGINT) + 1) r(i))`;
+    return `(SELECT ${start} + ${step} * i AS v FROM range(0, CAST(floor((${end} - (${start})) / (${step}) + 1e-9) AS BIGINT) + 1) r(i))`;
   }
 
   fn(name, a, nodes = []) {
-    if (name.startsWith('dax_')) {
-      if (name === 'dax_format_number') return formatNumber(a[0], JSON.parse(nodes[1].v), nodes[0].t, nodes[2].v);
-      if (name === 'dax_format_date') return formatDate(a[0], JSON.parse(nodes[1].v), nodes[2].v);
-      // HASH: each value with its type; text as DAX compares it (no case, no trailing spaces).
-      if (name === 'dax_hash') return `CAST(hash(${a.map((v, i) => {
-        const t = nodes[i]?.t ?? 'variant';
-        return `${this.str(t)}, ${t === 'string' ? `rtrim(lower(${v}), ' ')` : v}`;
-      }).join(', ')}) >> 1 AS BIGINT)`;
-      const sql = mathSQL(name, a) ?? serializeSQL(this, name, a, nodes) ?? financialSQL(name, a, nodes) ?? statisticalSQL(name, a, nodes);
-      if (sql != null) return sql;
-    }
     // A text function given a number reads it as text, as DAX converts it.
     const TEXT = { left: [0], right: [0], mid: [0], len: [0], upper: [0], lower: [0], trim: [0], trim_ends: [0], substitute: [0, 1, 2], replace: [0, 3],
       search: [0, 1], find: [0, 1], rept: [0], exact: [0, 1], unicode: [0], containsstring: [0, 1], containsstringexact: [0, 1],
@@ -166,7 +50,6 @@ export class DuckDBDialect extends Dialect {
     const [x, y, z, w] = a;
     switch (name) {
       case 'isblank': return `(${x} IS NULL)`;
-      case 'isnan': return `isnan(${x})`;
       case 'coalesce': return `COALESCE(${a.join(', ')})`;
       case 'greatest': return `greatest(${a.join(', ')})`;
       case 'least': return `least(${a.join(', ')})`;
@@ -175,13 +58,9 @@ export class DuckDBDialect extends Dialect {
       // A fixed decimal over a whole number: the exact quotient of ten-thousandths, rounded half
       // away from zero. Over 0 (or, for /, a blank): as / and DIVIDE do with any number.
       case 'cydiv': case 'cydivide': {
-        const body = (n, d) => {
-          const zero = name === 'cydiv' ? `CAST(sign(${n}) AS DOUBLE) / 0` : z ?? 'NULL';
-          return `CASE WHEN COALESCE(${d}, 0) = 0 THEN ${zero}
-          ELSE sign(${n}) * sign(${d}) * ((2 * abs(${n}) + abs(${d})) // (2 * abs(${d}))) / 10000 END`;
-        };
-        if (safeInline(x) && safeInline(y)) return `(${body(`CAST(round(${x} * 10000) AS HUGEINT)`, `CAST(${y} AS HUGEINT)`)})`;
-        return `[${body('dax_q.n', 'dax_q.d')}
+        const zero = name === 'cydiv' ? 'CAST(sign(dax_q.n) AS DOUBLE) / 0' : z ?? 'NULL';
+        return `[CASE WHEN COALESCE(dax_q.d, 0) = 0 THEN ${zero}
+          ELSE sign(dax_q.n) * sign(dax_q.d) * ((2 * abs(dax_q.n) + abs(dax_q.d)) // (2 * abs(dax_q.d))) / 10000 END
           FOR dax_q IN [{'n': CAST(round(${x} * 10000) AS HUGEINT), 'd': CAST(${y} AS HUGEINT)}]][1]`;
       }
       case 'iseven': return `(CAST(trunc(${x}) AS BIGINT) % 2 = 0)`;
@@ -196,12 +75,9 @@ export class DuckDBDialect extends Dialect {
       case 'mod': return `(${x} - ${y} * floor(${x} / ${y}))`;
       case 'quotient': return `CAST(trunc(${x} / ${y}) AS BIGINT)`;
       case 'round': return `round(${x}, CAST(${y} AS INTEGER))`;
-      // A fixed decimal: four places, within a 64-bit count of ten-thousandths.
-      case 'currency': {
-        const body = v => `CASE WHEN abs(${v}) >= 922337203685477.5808 THEN error('DAX: the result of a conversion or arithmetic operation is too large or too small for a fixed decimal number')
-        ELSE round(${v}, 4) END`;
-        return safeInline(x) ? `(${body(x)})` : `[${body('dax_c')} FOR dax_c IN [${x}]][1]`;
-      }
+      // A fixed decimal: four places, within a 64-bit count of ten-thousandths (bound once).
+      case 'currency': return `[CASE WHEN abs(dax_c) >= 922337203685477.5808 THEN error('DAX: the result of a conversion or arithmetic operation is too large or too small for a fixed decimal number')
+        ELSE round(dax_c, 4) END FOR dax_c IN [${x}]][1]`;
       // The value scaled to the digit that is kept is read to 15 significant digits before it is
       // cut, as Power BI does: 0.29 * 100 is 28.999999999999996 in binary, and ROUNDDOWN(0.29, 2)
       // is 0.29, not 0.28. The same for a multiple: 0.3 / 0.1 is 2.9999999999999996.
@@ -213,42 +89,26 @@ export class DuckDBDialect extends Dialect {
       case 'mround': return `(round(${g15(`${x} / ${y}`)}) * ${y})`;
       case 'rand': return 'random()';
       case 'randbetween': return `CAST(floor(random() * (${y} - ${x} + 1)) + ${x} AS BIGINT)`;
-      // n! as a double: 1 * 2 * .. * n in that order (exact to 22!, which DuckDB's HUGEINT
-      // factorial would overflow at 34!).
-      // Multiplied from n down, as Power BI does (FACT(25) is 1.5511210043330984E+25, not …986).
-      case 'fact': return `coalesce(list_product(CAST(range(CAST(${x} AS BIGINT), 0, -1) AS DOUBLE[])), 1)`;
+      case 'fact': return `factorial(CAST(${x} AS INTEGER))`;
       case 'even': return `CAST(sign(${x}) * ceil(abs(${x}) / 2) * 2 AS BIGINT)`;
       case 'odd': return `CAST(sign(${x}) * (ceil((abs(${x}) + 1) / 2) * 2 - 1) AS BIGINT)`;
       case 'value': return `CAST(${x} AS DOUBLE)`;
-      // Text as a date and time: ISO, or as en-US writes one (3/5/2024, March 5, 2024, 29-Feb-2024,
-      // with a time); a blank where it is none (the plan raises DAX's error there).
-      case 'parse_datetime': {
-        const tv = `trim(${x})`;
-        return safeInline(x) ? `(${enUsDate('', tv)})` : `[${enUsDate('')} FOR dax_d IN [${tv}]][1]`;
-      }
       case 'cast': {
         const t = JSON.parse(y.replace(/^'|'$/g, '"'));
         // Text as a date: ISO, or as en-US writes one (3/5/2024, March 5, 2024, with a time).
         if (t === 'datetime' && nodes[0]?.t === 'string')
-          return safeInline(x) ? `(${enUsDate(`, CAST(${x} AS TIMESTAMP)`, x)})` : `[${enUsDate(', CAST(dax_d AS TIMESTAMP)')} FOR dax_d IN [${x}]][1]`;
+          return `[COALESCE(TRY_CAST(dax_d AS TIMESTAMP), try_strptime(dax_d, [${EN_US_DATES.map(f => `'${f}'`).join(', ')}]), CAST(dax_d AS TIMESTAMP)) FOR dax_d IN [${x}]][1]`;
         return this.cast(x, t);
       }
       // text
       case 'left': return `left(${x}, ${y ?? 1})`;
       case 'right': return `right(${x}, ${y ?? 1})`;
       case 'mid': return `substring(${x}, ${y}, ${z})`;
-      // In UTF-16 code units, as DAX counts: a character past U+FFFF is two (LEN of an emoji is
-      // 2). Only a text with a character of four bytes in UTF-8 (three more than its count of
-      // characters, at least) is searched for them.
-      case 'len': {
-        const n = v => `(length(${v}) + CASE WHEN strlen(${v}) - length(${v}) >= 3 THEN length(regexp_replace(${v}, '[^\\x{10000}-\\x{10FFFF}]', '', 'g')) ELSE 0 END)`;
-        return safeInline(x) ? n(x) : `[${n('dax_l')} FOR dax_l IN [${x}]][1]`;
-      }
-      // (ß kept: DuckDB's upper makes it ẞ, Power BI's UPPER("straße") is "STRAßE".)
-      case 'upper': return `array_to_string(list_transform(string_split(${x}, 'ß'), lambda dax_u: upper(dax_u)), 'ß')`;
+      case 'len': return `length(${x})`;
+      case 'upper': return `upper(${x})`;
       case 'lower': return `lower(${x})`;
-      case 'trim': return `regexp_replace(trim(${x}, ' '), ' {2,}', ' ', 'g')`;
-      case 'trim_ends': return `trim(${x}, ' ')`;
+      case 'trim': return `regexp_replace(trim(${x}), ' {2,}', ' ', 'g')`;
+      case 'trim_ends': return `trim(${x})`;
       case 'substitute': {
         if (w === undefined) return `replace(${x}, ${y}, ${z})`;
         // The w-th occurrence only: it starts after the first w pieces of the text split on the
@@ -270,8 +130,7 @@ export class DuckDBDialect extends Dialect {
       case 'rept': return `repeat(${x}, CAST(${y} AS INTEGER))`;
       case 'exact': return `(COALESCE(${x}, '') = COALESCE(${y}, ''))`;
       case 'unichar': return `chr(CAST(${x} AS INTEGER))`;
-      // Of "", a blank (DuckDB's is -1).
-      case 'unicode': return `NULLIF(unicode(${x}), -1)`;
+      case 'unicode': return `unicode(${x})`;
       case 'containsstring': return `contains(lower(COALESCE(${x}, '')), lower(COALESCE(${y}, '')))`;
       case 'containsstringexact': return `contains(COALESCE(${x}, ''), COALESCE(${y}, ''))`;
       // A path's items: "" is a path of none, and a blank path's length is blank; a position past
@@ -286,7 +145,7 @@ export class DuckDBDialect extends Dialect {
       case 'date_serial': return dateSerial(x);
       case 'serial_date': return serialDate(x);
       // dates
-      case 'date': return `CAST(make_date(CAST(${x} AS BIGINT), 1, 1) + to_months(CAST(round(${y}) AS INTEGER) - 1) + to_days(CAST(round(${z}) AS INTEGER) - 1) AS DATE)`;
+      case 'date': return `CAST(make_date(CAST(${x} AS BIGINT), 1, 1) + to_months(CAST(${y} AS INTEGER) - 1) + to_days(CAST(${z} AS INTEGER) - 1) AS DATE)`;
       // A time is a date and time on day zero (1899-12-30), as in DAX.
       // Hours past 23, minutes and seconds past 59 carry, and the day they make is dropped.
       case 'time': return `(TIMESTAMP '1899-12-30' + to_microseconds(CAST(round(((CAST(${x} AS BIGINT) * 3600 + CAST(${y} AS BIGINT) * 60 + CAST(${z} AS DOUBLE)) % 86400) * 1000000) AS BIGINT)))`;
@@ -301,7 +160,7 @@ export class DuckDBDialect extends Dialect {
       case 'weeknum': return `CASE WHEN CAST(${y} AS INTEGER) = 21 THEN weekofyear(${x})
         WHEN CAST(${y} AS INTEGER) = 2 THEN CAST(floor((dayofyear(${x}) - 1 + isodow(make_date(year(${x}), 1, 1)) - 1) / 7) + 1 AS BIGINT)
         ELSE CAST(floor((dayofyear(${x}) - 1 + dayofweek(make_date(year(${x}), 1, 1))) / 7) + 1 AS BIGINT) END`;
-      case 'eomonth': return `last_day(${x} + to_months(CAST(round(${y}) AS INTEGER)))`;
+      case 'eomonth': return `last_day(${x} + to_months(CAST(${y} AS INTEGER)))`;
       case 'add_interval': {
         const u = unit(z);
         // A date moved by days or months stays a DATE (DATE + INTERVAL is a TIMESTAMP, and a
@@ -309,7 +168,7 @@ export class DuckDBDialect extends Dialect {
         const asDate = v => (nodes[0]?.t === 'date' ? `CAST(${v} AS DATE)` : v);
         if (u === 'DAY') return asDate(`(${x} + to_days(CAST(${y} AS INTEGER)))`);
         if (u === 'WEEK') return asDate(`(${x} + to_days(7 * CAST(${y} AS INTEGER)))`);
-        if (u === 'MONTH' || u === 'QUARTER' || u === 'YEAR') return asDate(`(${x} + to_months(${u === 'YEAR' ? 12 : u === 'QUARTER' ? 3 : 1} * CAST(round(${y}) AS INTEGER)))`);
+        if (u === 'MONTH' || u === 'QUARTER' || u === 'YEAR') return asDate(`(${x} + to_months(${u === 'YEAR' ? 12 : u === 'QUARTER' ? 3 : 1} * CAST(${y} AS INTEGER)))`);
         return `(${x} + INTERVAL (${y}) ${u})`;
       }
       case 'datediff': {
@@ -318,8 +177,7 @@ export class DuckDBDialect extends Dialect {
         if (u === 'week') return `(date_diff('day', CAST(${x} AS DATE) - CAST(dayofweek(${x}) AS INTEGER), CAST(${y} AS DATE) - CAST(dayofweek(${y}) AS INTEGER)) // 7)`;
         return `date_diff('${u}', ${x}, ${y})`;
       }
-      // (Of a blank constant, the error IFERROR takes out of DATEVALUE's: DuckDB types no NULL.)
-      case 'start_of': return x === 'NULL' ? 'CAST(NULL AS DATE)' : `CAST(date_trunc('${unit(y).toLowerCase()}', ${x}) AS DATE)`;
+      case 'start_of': return `CAST(date_trunc('${unit(y).toLowerCase()}', ${x}) AS DATE)`;
       case 'end_of': {
         const u = unit(y);
         if (u === 'MONTH') return `last_day(${x})`;
@@ -337,13 +195,11 @@ export class DuckDBDialect extends Dialect {
   agg(fn, x, extra = {}) {
     const f = extra.filter ? ` FILTER (WHERE ${extra.filter})` : '';
     switch (fn) {
-      case 'ordered_sum': return `SUM(${x} ORDER BY ${extra.order.join(', ')})${f}`;
       // extra.exact: a sum of floating-point values as a DECIMAL's, the same in any order (a
-      // measure written twice and compared: a RANKX's row and the rows it ranks).
-      case 'sum': if (extra.order?.length) return `SUM(${x} ORDER BY ${extra.order.join(', ')})${f}`;
-        return extra.exact && extra.t === 'double'
-        ? `CAST(SUM(CAST(${x} AS DECIMAL(38,15)))${f} AS DOUBLE)`
-        : `SUM(${x})${f}`;
+      // measure written twice and compared: a RANKX's row and the rows it ranks; 'groups': left a
+      // DECIMAL, for the groups it is added up from).
+      case 'sum': return extra.exact && extra.t === 'double'
+        ? (extra.exact === 'groups' ? `SUM(CAST(${x} AS DECIMAL(38,15)))${f}` : `CAST(SUM(CAST(${x} AS DECIMAL(38,15)))${f} AS DOUBLE)`) : `SUM(${x})${f}`;
       // A sum of fixed decimals (x is the value before it is made one): each rounded to four
       // places, and an error if one is out of range, as currency() does row by row; the range
       // checked once, on the largest.
@@ -360,16 +216,7 @@ export class DuckDBDialect extends Dialect {
       case 'dcountnb': return `NULLIF(COUNT(DISTINCT ${x})${f}, 0)`;
       case 'countblank': return `NULLIF(COUNT(*) FILTER (WHERE ${x} IS NULL${extra.filter ? ` AND ${extra.filter}` : ''}), 0)`;
       case 'hasone': return `COALESCE(COUNT(DISTINCT ${x})${f} + MAX(CASE WHEN ${x} IS NULL THEN 1 ELSE 0 END)${f} = 1, FALSE)`;
-      // As Power BI multiplies: the size from the sum of logarithms (PRODUCT of 1..5 and 2 is
-      // 239.99999999999997), a fixed decimal's of the whole number of ten-thousandths it holds;
-      // the sign from the negatives counted, 0 when one is 0.
-      case 'product': {
-        const where = c => `COUNT(*) FILTER (WHERE ${c}${extra.filter ? ` AND ${extra.filter}` : ''})`;
-        const size = extra.argT === 'decimal'
-          ? `exp(SUM(ln(abs(CAST(${x} AS DOUBLE)) * 10000))${f} - COUNT(${x})${f} * ln(10000))`
-          : `exp(SUM(ln(abs(CAST(${x} AS DOUBLE))))${f})`;
-        return `CASE WHEN COUNT(${x})${f} = 0 THEN NULL WHEN ${where(`${x} = 0`)} > 0 THEN 0 ELSE (1 - 2 * (${where(`${x} < 0`)} % 2)) * ${size} END`;
-      }
+      case 'product': return `product(${x})${f}`;
       case 'median': return `median(${x})${f}`;
       case 'stdev_s': return `stddev_samp(${x})${f}`;
       case 'stdev_p': return `stddev_pop(${x})${f}`;

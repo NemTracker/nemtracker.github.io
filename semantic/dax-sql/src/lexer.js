@@ -6,9 +6,9 @@
 //   col  [name] (v without brackets, ]] unescaped)
 //   param @name, a query parameter
 //   op   an operator or punctuation
-import { DaxError, syntax } from './errors.js?v=66bf66a';
+import { DaxError, syntax } from './errors.js?v=ef9d612';
 
-// => and : belong to DEFINE FUNCTION.
+// (=> and : are DEFINE FUNCTION's, which the parser reports as not supported.)
 const OPS = ['==', '=>', ':', '&&', '||', '<>', '<=', '>=', '=', '<', '>', '+', '-', '*', '/', '^', '&', '(', ')', '{', '}', ','];
 
 export function lex(src) {

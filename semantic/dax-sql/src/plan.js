@@ -96,10 +96,9 @@ export const apply = (left, right, outer = false) => ({ k: 'apply', outer, left,
 // A column's type: the first branch's that has one (a branch's BLANK() is of no type).
 const unionCols = srcs => copy(srcs[0].cols).map((c, i) => (c.t === 'blank' ? { ...c, t: srcs.find(s => s.cols[i].t !== 'blank')?.cols[i].t ?? c.t } : c));
 export const union = (srcs, cols = unionCols(srcs)) => ({ k: 'union', srcs, picks: srcs.map(s => s.cols.slice(0, cols.length)), cols });
-// Each function with its own order: [{ name, fn, order, a (its arguments: SUM's value), t }].
-// SUM's frame is the order's: the rows up to the current one and those tied with it.
+// Each function with its own order: [{ name, fn, order }].
 export function window(src, part, fns) {
-  const fs = fns.map(f => ({ ...f, col: f.col ?? newCol(f.name, f.t ?? 'int', { nn: !f.a?.length }) }));
+  const fs = fns.map(f => ({ ...f, col: f.col ?? newCol(f.name, 'int', { nn: true }) }));
   return { k: 'window', src, part, fns: fs, cols: [...src.cols, ...fs.map(f => f.col)] };
 }
 export const series = (start, end, step, t, name, src = null) => ({ k: 'series', src, start, end, step, t, cols: [newCol(name, t)] });

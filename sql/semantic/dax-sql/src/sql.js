@@ -11,7 +11,7 @@
 //
 // is SUMMARIZECOLUMNS of the groups and the aggregates, under CALCULATETABLE of the WHERE's
 // conditions, FILTERed by the HAVING, with the ORDER BY of DAX; LIMIT and OFFSET are the
-// SQL's. GROUP BY a, ROLLUP(b) is ROLLUPADDISSUBTOTAL, GROUPING(b) AS name in the SELECT its flag;
+// SQL's. GROUP BY a, ROLLUP(b) with GROUPING(b) AS name in the SELECT is ROLLUPADDISSUBTOTAL;
 // FETCH FIRST n ROWS WITH TIES is TOPN. A measure keeps its own definition: there is no way
 // to change the filter context besides WHERE. The result is the DAX query's syntax tree
 // (parser.js's), which the compiler takes as it is: no DAX text between them.
@@ -24,12 +24,12 @@
 // A parameter marker (?, $1, $name) is a value the engine binds when it runs the SQL: written
 // back in its place ($n for the n-th ?, so that it can be written more than once), of the type
 // of what it is compared with (x = ?, x IN (?, ?), x BETWEEN ? AND ?), or CAST(? AS type)'s.
-import { DaxError } from './errors.js?v=66bf66a';
+import { DaxError } from './errors.js?v=ef9d612';
 
 const lc = s => String(s).toLowerCase();
 const sqlSyntax = (msg, pos, src) => new DaxError(`SQL syntax: ${msg}`, { code: 'SYNTAX', pos, src });
 const sqlSemantic = msg => new DaxError(`SQL: ${msg}`, { code: 'SEMANTIC' });
-const sqlUnsupported = msg => new DaxError(`SQL: ${msg} does not work yet`, { code: 'ERROR' });
+const sqlUnsupported = msg => new DaxError(`SQL: ${msg} is not supported`, { code: 'UNSUPPORTED' });
 
 // --- tokens ------------------------------------------------------------------------------
 //   num, str ('text'), id (a bare name), qid ("name", [name], `name`), op, marker ($1, $name;
@@ -113,8 +113,8 @@ const KEYWORDS = new Set(['SELECT', 'FROM', 'WHERE', 'GROUP', 'BY', 'HAVING', 'O
   'OR', 'NOT', 'IN', 'IS', 'NULL', 'BETWEEN', 'LIKE', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'ASC', 'DESC', 'NULLS',
   'ALL', 'DISTINCT', 'TRUE', 'FALSE', 'CAST', 'JOIN', 'UNION', 'ON', 'WITH', 'QUALIFY', 'WINDOW', 'OVER', 'INTERSECT',
   'EXCEPT', 'FETCH', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'USING', 'NATURAL']);
-// EXTRACT(field FROM x): DAX's function of the field (DAYOFWEEK is ISO 8601 Monday=1..Sunday=7).
-const EXTRACT = new Set(['YEAR', 'QUARTER', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'DAYOFWEEK', 'DAYOFYEAR']);
+// EXTRACT(field FROM x): DAX's function of the field.
+const EXTRACT = new Set(['YEAR', 'QUARTER', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND']);
 
 class Parser {
   constructor(src) { this.src = src; this.toks = lex(src); this.i = 0; }
@@ -328,7 +328,7 @@ class Parser {
     if (not) throw this.err('expected IN, BETWEEN or LIKE');
     return l;
   }
-  // || binds looser than + and -, as in DuckDB: 'a' || 1 + 2 is 'a3'.
+  // || binds looser than + and -, as in PostgreSQL and DuckDB: 'a' || 1 + 2 is 'a3'.
   add() {
     const at = this.tok?.at;
     let l = this.sum();
@@ -403,10 +403,10 @@ class Parser {
       const up = t.v.toUpperCase();
       if (up === 'NULL') return this.node({ k: 'null' }, at);
       if (up === 'TRUE' || up === 'FALSE') return this.node({ k: 'bool', v: up === 'TRUE' }, at);
-      if ((up === 'DATE' || up === 'TIMESTAMP' || up === 'TIMESTAMP_NTZ') && this.tok?.t === 'str') {
+      if ((up === 'DATE' || up === 'TIMESTAMP') && this.tok?.t === 'str') {
         const s = this.tok;
         this.i++;
-        return this.node({ k: 'date', v: s.v, time: up !== 'DATE' }, at);
+        return this.node({ k: 'date', v: s.v, time: up === 'TIMESTAMP' }, at);
       }
       if (up === 'CASE') return this.caseExpr(at);
       if (up === 'EXTRACT' && this.isOp('(')) {
@@ -481,7 +481,7 @@ const FUNCS = { LENGTH: 'LEN', CHAR_LENGTH: 'LEN', SUBSTRING: 'MID', SUBSTR: 'MI
 const CASTS = { INT: 'INTEGER', INTEGER: 'INTEGER', BIGINT: 'INTEGER', SMALLINT: 'INTEGER', TINYINT: 'INTEGER',
   DOUBLE: 'DOUBLE', FLOAT: 'DOUBLE', REAL: 'DOUBLE', DECIMAL: 'DOUBLE', NUMERIC: 'DOUBLE',
   VARCHAR: 'STRING', TEXT: 'STRING', STRING: 'STRING', CHAR: 'STRING', BOOLEAN: 'BOOLEAN', BOOL: 'BOOLEAN',
-  DATE: 'DATETIME', TIMESTAMP: 'DATETIME', TIMESTAMP_NTZ: 'DATETIME', DATETIME: 'DATETIME' };
+  DATE: 'DATETIME', TIMESTAMP: 'DATETIME', DATETIME: 'DATETIME' };
 
 // The DAX tree's nodes (parser.js).
 const D = {
@@ -733,42 +733,6 @@ export class SqlTranslator {
           const [a, b] = e.args.map(sub);
           return D.call('IF', D.bin('==', a, b), D.call('BLANK'), a);
         }
-        const orBlank = (xs, body) => D.call('IF', xs.map(x => D.call('ISBLANK', x)).reduce((a, b) => D.bin('||', a, b)), D.call('BLANK'), body);
-        const datePart = (part, x) => {
-          // OSSIE_SQL_2026 DAYOFWEEK is ISO 8601 (Monday=1..Sunday=7, apache/ossie#848).
-          if (part === 'DAYOFWEEK') return orBlank([x], D.call('WEEKDAY', x, D.num(2)));
-          if (part === 'DAYOFYEAR') return orBlank([x], D.bin('+', D.call('DATEDIFF', D.call('DATE', D.call('YEAR', x), D.num(1), D.num(1)), x, D.word('DAY')), D.num(1)));
-          if (EXTRACT.has(part)) return orBlank([x], D.call(part, x));
-          throw sqlUnsupported(`DATE_PART('${part}', ...)`);
-        };
-        if ((e.fn === 'DAYOFWEEK' || e.fn === 'DAYOFYEAR') && e.args.length === 1) return datePart(e.fn, sub(e.args[0]));
-        if (e.fn === 'DATE_PART' && e.args.length === 2 && e.args[0].k === 'str') return datePart(e.args[0].v.toUpperCase(), sub(e.args[1]));
-        if (e.fn === 'DATE_TRUNC' && e.args.length === 2 && e.args[0].k === 'str') {
-          const d = sub(e.args[1]), u = e.args[0].v.toLowerCase();
-          const body = u === 'year' ? D.call('DATE', D.call('YEAR', d), D.num(1), D.num(1))
-            : u === 'quarter' ? D.call('DATE', D.call('YEAR', d), D.bin('+', D.bin('*', D.bin('-', D.call('QUARTER', d), D.num(1)), D.num(3)), D.num(1)), D.num(1))
-            : u === 'month' ? D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.num(1))
-            : u === 'week' ? D.bin('-', D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.call('DAY', d)), D.bin('-', D.call('WEEKDAY', d, D.num(2)), D.num(1)))
-            : u === 'day' ? D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.call('DAY', d))
-            : null;
-          if (!body) throw sqlUnsupported(`DATE_TRUNC('${e.args[0].v}', ...)`);
-          return orBlank([d], body);
-        }
-        // OSSIE_SQL_2026 DATEDIFF(part, start, end): boundary-crossing count, Monday-start week (#816).
-        if (e.fn === 'DATEDIFF' && e.args.length === 3 && e.args[0].k === 'name' && e.args[0].parts.length === 1) {
-          const unit = e.args[0].parts[0].toUpperCase();
-          if (['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'].includes(unit)) {
-            const a = sub(e.args[1]), b = sub(e.args[2]);
-            if (unit === 'WEEK') return orBlank([a, b], D.call('DATEDIFF', D.bin('-', a, D.num(1)), D.bin('-', b, D.num(1)), D.word('WEEK')));
-            return orBlank([a, b], D.call('DATEDIFF', a, b, D.word(unit)));
-          }
-        }
-        // SQL:2023 feature T054 (apache/ossie#933): GREATEST/LEAST return NULL if any argument is NULL.
-        if ((e.fn === 'GREATEST' || e.fn === 'LEAST') && e.args.length >= 2) {
-          const fn = e.fn === 'GREATEST' ? 'MAX' : 'MIN';
-          const xs = e.args.map(sub);
-          return orBlank(xs, xs.reduce((a, b) => D.call(fn, a, b)));
-        }
         // LOG(b, x): SQL's base comes first, DAX's last.
         if (e.fn === 'LOG' && e.args.length === 2) return D.call('LOG', sub(e.args[1]), sub(e.args[0]));
         // SQL's TRIM trims the ends only (DAX's also makes each run of spaces inside one space).
@@ -786,9 +750,7 @@ export class SqlTranslator {
     if (/[%_]/.test(inner)) throw sqlUnsupported(`LIKE '${p}' (only 'x', 'x%', '%x' and '%x%')`);
     const x = this.dax(e.e, ctx), s = D.str(inner), n = D.num([...inner].length);
     const starts = p.startsWith('%'), ends = p.length > 1 && p.endsWith('%');
-    // (CONTAINSSTRING's own: a blank holds nothing and ? * ~ are wildcards; LIKE's: a blank is "",
-    // the pattern's characters themselves.)
-    const c = starts && ends ? D.call('CONTAINSSTRING', D.bin('&', x, D.str('')), D.str(inner.replace(/[?*~]/g, '~$&'))) : ends ? D.bin('=', D.call('LEFT', x, n), s)
+    const c = starts && ends ? D.call('CONTAINSSTRING', x, s) : ends ? D.bin('=', D.call('LEFT', x, n), s)
       : starts ? D.bin('=', D.call('RIGHT', x, n), s) : D.bin('=', x, s);
     return { x, c };
   }
@@ -1368,8 +1330,9 @@ export class SqlTranslator {
           rollups.push(g.args.map(level => {
             const cols = (level.k === 'row' ? level.items : [level]).map(groupCol);
             const flag = flags.find(f => cols.includes(f.grouping))
-              // A level the SELECT has no GROUPING of: its flag, left out of the result.
-              ?? { name: `__level${rollups.length + 1}_${cols.map(c => c.name).join('_')}`, hidden: true };
+              // Over datasets, a level the SELECT has no GROUPING of: its flag, left out of the result.
+              ?? (ossie ? { name: `__level${rollups.length + 1}_${cols.map(c => c.name).join('_')}`, hidden: true } : null);
+            if (!flag) throw sqlSemantic(`ROLLUP(${level.src}) needs GROUPING(${level.k === 'row' ? level.items[0].src : level.src}) in the SELECT: its subtotal rows' flag`);
             return { cols, flag };
           }));
           continue;

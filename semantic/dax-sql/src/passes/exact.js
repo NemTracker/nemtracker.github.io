@@ -3,9 +3,8 @@
 // sales against each customer's, to count those selling as much or more) may then differ in their
 // last digit, and a value fail to equal itself. A comparison whose two sides both read such sums
 // has them added exactly (as decimals, the same in any order: an aggregate's extra.exact, which
-// each dialect writes). One that compares a sum with a constant is left as it is. The relation of
-// an EXISTS is read as any other (a table filter comparing two measures: DuckDB's plan keeps it).
-import { kids, scalarsOf, existsOf } from './decorrelate.js?v=66bf66a';
+// each dialect writes). One that compares a sum with a constant is left as it is.
+import { kids, scalarsOf } from './decorrelate.js?v=ef9d612';
 
 const COMPARE = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'key']);
 const FLOAT = new Set(['sum', 'avg']);
@@ -18,7 +17,6 @@ export function exact(root) {
     if (seen.has(r)) return;
     seen.add(r);
     kids(r).forEach(index);
-    for (const x of scalarsOf(r)) existsOf(x).forEach(index);
     switch (r.k) {
       case 'aggregate':
         r.aggs.forEach(a => made.set(a.col, { agg: a }));
@@ -33,8 +31,7 @@ export function exact(root) {
   index(root.src);
 
   // The floating-point sums a value reads, through the columns it reads.
-  // deep: also walk into an aggregate's argument (inner pre-aggregated sums from belowJoins/rollUp).
-  const sums = (x, deep = false, out = new Set(), at = new Set()) => {
+  const sums = (x, out = new Set(), at = new Set()) => {
     for (const c of refs(x)) {
       const stack = [c];
       while (stack.length) {
@@ -43,17 +40,15 @@ export function exact(root) {
         at.add(col);
         const m = made.get(col);
         if (!m) continue;
-        if (m.agg) {
-          if (FLOAT.has(m.agg.fn) && (m.agg.extra?.t ?? col.t) === 'double') out.add(m.agg);
-          if (deep && m.agg.arg) stack.push(...refs(m.agg.arg));
-        } else stack.push(...m.reads);
+        if (m.agg) { if (FLOAT.has(m.agg.fn) && (m.agg.extra?.t ?? col.t) === 'double') out.add(m.agg); }
+        else stack.push(...m.reads);
       }
     }
     return out;
   };
   const mark = x => walk(x, y => {
     if ((y.k !== 'pop' && y.k !== 'op') || !COMPARE.has(y.op) || y.a.length !== 2) return;
-    const a = sums(y.a[0], true), b = sums(y.a[1], true);
+    const a = sums(y.a[0]), b = sums(y.a[1]);
     if (!a.size || !b.size) return;
     for (const g of [...a, ...b]) g.extra = { ...g.extra, exact: true };
   });
@@ -62,16 +57,13 @@ export function exact(root) {
     if (done.has(r)) return;
     done.add(r);
     kids(r).forEach(visit);
-    for (const x of scalarsOf(r)) existsOf(x).forEach(visit);
     if (r.k === 'shared') visit(r.def.rel);
     scalarsOf(r).forEach(mark);
     // A ranking (TOPN's ties, RANK's) compares the values it orders by: each of their sums exact.
-    if (r.k === 'window') for (const f of r.fns) for (const o of f.order) for (const g of sums(o.expr, true)) g.extra = { ...g.extra, exact: true };
+    if (r.k === 'window') for (const f of r.fns) for (const o of f.order) for (const g of sums(o.expr)) g.extra = { ...g.extra, exact: true };
   };
   for (const d of root.defs ?? []) visit(d.rel);
   visit(root.src);
-  // Explicit ORDER BY keys on a float sum can tie and be broken by secondary keys: sum exact.
-  for (const o of root.order ?? []) if (o.explicit) for (const g of sums(o.expr, true)) g.extra = { ...g.extra, exact: true };
   return root;
 }
 

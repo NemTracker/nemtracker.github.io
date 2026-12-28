@@ -8,63 +8,35 @@
 // aggregates its expressions take for each of its rows, its conditions, and what it outputs.
 // render() makes it a relation: { rel, list }, list the relation's columns that are the
 // table's, in order, as references.
-import * as ir from './ir.js?v=66bf66a';
-import * as P from './plan.js?v=66bf66a';
-import { Ctx, narrow, EMPTY_CTX } from './context.js?v=66bf66a';
-import { DaxError, semantic, unsupported } from './errors.js?v=66bf66a';
-import { outputNames, daxName } from './plan-sql.js?v=66bf66a';
-import { canon, text } from './passes/fuse.js?v=66bf66a';
-import { free, subst, conjuncts, existsOf } from './passes/decorrelate.js?v=66bf66a';
-import { clone } from './passes/clone.js?v=66bf66a';
-import { orphanHint, relSide } from './model.js?v=66bf66a';
+import * as ir from './ir.js?v=ef9d612';
+import * as P from './plan.js?v=ef9d612';
+import { Ctx, narrow, EMPTY_CTX } from './context.js?v=ef9d612';
+import { semantic, unsupported } from './errors.js?v=ef9d612';
+import { outputNames, daxName } from './plan-sql.js?v=ef9d612';
+import { canon, text } from './passes/fuse.js?v=ef9d612';
+import { free, subst, conjuncts } from './passes/decorrelate.js?v=ef9d612';
+import { clone } from './passes/clone.js?v=ef9d612';
+import { orphanHint, relSide } from './model.js?v=ef9d612';
 
 const lc = s => String(s).toLowerCase();
 const withRow = (scope, row, res) => { const s = new Map(scope); s.set(row.id, res); return s; };
 const isTrue = x => x.k === 'lit' && x.v === true;
 const int = v => ir.lit(v, 'int');
-class AmbiguousSecurityPath extends DaxError {}
 // The SQL CASE of the plan's own operators: { w: [[cond, value]], e }, typed t.
 const when = (w, e, t) => ({ k: 'case', w, e, t, nn: false });
 
 // START AT: the rows from the first that is at or after the values, in the order (a blank comes
 // first ascending, last descending); each value counts within the rows equal on those before it.
-function startAt(keys, order, vals, lits, typedCursor) {
+function startAt(keys, order, vals, lits) {
   const after = i => {
     const k = keys[i], v = vals[i], blank = lits[i].v === null;
     if (order[i].desc) return blank ? P.FALSE : P.or([P.cmp('lt', k, v), P.isNull(k)]);
     return blank ? P.notNull(k) : P.cmp('gt', k, v);
   };
-  // At equal numeric values the fixed-decimal member follows an integral cursor in
-  // ascending order (and precedes it in descending order).
-  const currencyTie = i => typedCursor && keys[i].t === 'decimal' && lits[i].t === 'int';
-  const same = i => currencyTie(i) ? P.FALSE : P.key(keys[i], vals[i]);
+  const same = i => P.key(keys[i], vals[i]);
   const alts = vals.map((_, i) => P.and([...vals.slice(0, i).map((__, j) => same(j)), after(i)]));
   alts.push(P.and(vals.map((_, i) => same(i))));
-  for (let i = 0; i < vals.length; i++) if (currencyTie(i) && !order[i].desc)
-    alts.push(P.and([...vals.slice(0, i).map((_, j) => same(j)), P.key(keys[i], vals[i])]));
   return P.or(alts);
-}
-
-// A table that is a table of constants (rows), through filters and SELECTCOLUMNS-like projections
-// over it: each row's place in it appended as a last column, carried up to the table's own last
-// column; its index there, or -1 when the table is not one (its rows' order is the engine's).
-function carryPosition(table) {
-  const chain = [];
-  let x = table;
-  while (x.k === 'project' || x.k === 'filter') {
-    if (x.k === 'project' && x.keep) return -1;
-    chain.push(x);
-    x = x.src;
-  }
-  if (x.k !== 'rows' || x.rows.length < 2) return -1;
-  x.rows = x.rows.map((r, i) => [...r, ir.lit(i, 'int')]);
-  x.cols.push({ name: '__pos', lineage: null, t: 'int' });
-  for (const p of chain.reverse()) {
-    if (p.k !== 'project') continue;
-    p.items.push({ name: '__pos', expr: ir.col(p.row, p.src.cols.length - 1), lineage: null, t: 'int' });
-    p.cols.push({ name: '__pos', lineage: null, t: 'int' });
-  }
-  return table.cols.length - 1;
 }
 
 export class Lowerer {
@@ -79,8 +51,14 @@ export class Lowerer {
     this.defOf = new Map();
     this.fusions = [];       // stack: the Fusion an aggregate goes to, or null (inside a table)
     this.fusedIn = new Map(); // a fused aggregate (its node) -> its group
+    this.checks = 0;         // > 0 while writing whether a table has its blank row (orphans)
     this.hint = orphanHint(options); // what the caller knows of each relationship's keys (index.js: orphans)
+    this.reads = new Set();  // the model tables the statement scans, those checks aside
+    this.blanks = false;     // whether a blank row was written
   }
+  // A statement that reads one table only, with a blank row in it: compiled again without.
+  readsOneTable() { return this.blanks && this.reads.size === 1; }
+
   // f, its aggregates fused into none (a table's, a subquery's: their rows are their own).
   isolated(f) {
     this.fusions.push(null);
@@ -108,32 +86,24 @@ export class Lowerer {
 
   // --- the query ---------------------------------------------------------------------------
 
-  query({ table, row, order, start = [], width = table.cols.length }) {
-    // Rows tied in the ORDER BY keep the order of the table of constants they come from (a table
-    // constructor's, an INFO function's: Power BI's answers), carried up as a hidden last column.
-    // (`width`: the columns shown, a sort key's kind hidden after them: compiler.evaluates.)
-    const pos = order.length ? carryPosition(table) : -1;
+  query({ table, row, order, start = [] }) {
     const inner = this.table(table, new Map()).render();
-    const outCols = table.cols.slice(0, width);
-    const outNames = outputNames(outCols, this.options.columnNames ?? 'short');
+    const outNames = outputNames(table.cols, this.options.columnNames ?? 'short');
     const b = this.fromRendered(inner, table.cols);
     const scope = new Map([[row.id, b.res]]);
     const keys = order.map(o => this.scalar(o.expr, scope, b));
-    if (start.length) b.where.push(startAt(keys, order, start.map(v => this.scalar(v, scope, b)), start, true));
+    if (start.length) b.where.push(startAt(keys, order, start.map(v => this.scalar(v, scope, b)), start));
     const by = typeof this.options.castOutput === 'object' ? this.options.castOutput : null;
     const cast = this.options.castOutput !== false;
-    const items = outCols.map((c, i) => ({
+    const items = table.cols.map((c, i) => ({
       name: outNames[i], expr: inner.list[i].expr,
       by: by?.[c.t] ?? null,
       cast: !by && cast && ir.isNum(c.t) ? (c.t === 'int' ? 'int' : 'double') : null,
     }));
     return {
-      // Rows tied in the query's ORDER BY in the order of their columns' values, so that an answer
-      // is the same from one run to the next (an engine leaves ties in any order).
-      plan: P.output(b.body(), items, [...keys.map((k, i) => ({ expr: k, desc: order[i].desc, explicit: true })),
-        ...(pos >= 0 ? [{ expr: inner.list[pos].expr, desc: false }] : keys.length ? items.filter(it => it.expr.k !== 'lit').map(it => ({ expr: it.expr, desc: false })) : [])], this.defs),
-      ordered: order.length > 0, orderKeys: keys.length,
-      columns: outCols.map((c, i) => ({ name: outNames[i], dax: daxName(c), type: c.t, lineage: c.lineage ? `'${c.lineage.table.name}'[${c.lineage.name}]` : null })),
+      plan: P.output(b.body(), items, keys.map((k, i) => ({ expr: k, desc: order[i].desc })), this.defs),
+      ordered: order.length > 0,
+      columns: table.cols.map((c, i) => ({ name: outNames[i], dax: daxName(c), type: c.t, lineage: c.lineage ? `'${c.lineage.table.name}'[${c.lineage.name}]` : null })),
     };
   }
 
@@ -144,7 +114,7 @@ export class Lowerer {
     switch (x.k) {
       case 'scan': return this.scanBlock(x.table, x.ctx, scope);
       case 'filter': {
-        const b = this.open(this.table(this.ghostCross(x), scope));
+        const b = this.open(this.table(x.src, scope));
         const was = this.filtering;
         this.filtering = b;
         try { b.where.push(this.rowFused(b, x, () => this.scalar(x.pred, withRow(scope, x.row, b.res), b), scope)); } finally { this.filtering = was; }
@@ -176,16 +146,8 @@ export class Lowerer {
         b.open = false;
         return b;
       }
+      case 'topnskip': return this.topnSkip(x, scope);
       case 'subindex': return this.subIndex(x, scope);
-      // A table and, for each row, the sum of `arg` over its rows whose `on` is at or past the
-      // row's in the order (ties in): a window SUM, the order's frame (functions/aggregate.js).
-      case 'runsum': {
-        const r = this.table(x.src, scope).render();
-        // (Ordered by the value with a blank as 0, as the comparison has it.)
-        const on = r.list[x.on].expr, zero = { k: 'pop', op: 'coalesce', a: [on, { k: 'lit', v: 0, t: 'int', nn: true }], t: on.t, nn: true };
-        const w = P.window(r.rel, [], [{ name: 'run', fn: 'sum', t: x.cols.at(-1).t, a: [r.list[x.arg].expr], order: [{ expr: zero, desc: x.desc }] }]);
-        return this.fromList(w, [...r.list, { expr: P.ref(w.fns[0].col), lineage: null, name: 'run' }], x.cols);
-      }
       case 'join': {
         // NATURALINNERJOIN, NATURALLEFTOUTERJOIN: on the common columns, a blank matching a blank.
         const l = this.wrap(this.table(x.left, scope));
@@ -210,10 +172,7 @@ export class Lowerer {
         const b = this.wrap(this.table(x.srcs[0], scope));
         for (const s of x.srcs.slice(1)) {
           const r = this.table(s, scope).render();
-          // A text matched as = matches it, without regard to case (Power BI: INTERSECT({"red"},
-          // VALUES(Product[Color])) is "red"), a blank by a blank.
-          const match = (l, rr, t) => (t === 'string' ? P.or([P.same(l, rr), P.eq(l, rr)]) : P.same(l, rr));
-          const has = P.exists(P.select(r.rel, P.and(x.cols.map((c, i) => match(r.list[i].expr, b.res.col(i), c.t)))));
+          const has = P.exists(P.select(r.rel, P.and(x.cols.map((_, i) => P.same(r.list[i].expr, b.res.col(i))))));
           b.where.push(x.k === 'except' ? P.not(has) : has);
         }
         return b;
@@ -240,35 +199,6 @@ export class Lowerer {
         return this.fromRel(this.shared(x, () => this.exact(this.table(x.src, new Map()).render())), x.cols);
       case 'paths': return this.fromRel(this.paths(x), x.cols);
       case 'sc': return this.summarizeColumns(x, scope);
-      case 'densify': {
-        const r = this.exact(this.table(x.src, scope).render());
-        const key = `densify|${this.defs.size}|${r.cols.map(c => c.id).join(',')}`;
-        const axisRels = x.axes.map(idxs => {
-          const s = this.shared(key, () => r);
-          return P.distinct(P.project(s, idxs.map(i => ({ name: r.cols[i].name, expr: P.ref(s.cols[i]), lineage: r.cols[i].lineage, t: r.cols[i].t }))));
-        });
-        const crossed = axisRels.reduce((a, b) => P.join('cross', a, b));
-        const rightBase = this.shared(key, () => r);
-        const present = P.newCol('_present', 'int', { nn: true });
-        const right = P.projectAs(rightBase, [
-          ...rightBase.cols.map(c => ({ col: c, expr: P.ref(c) })),
-          { col: present, expr: { k: 'lit', v: 1, t: 'int', nn: true } },
-        ]);
-        const flatAxes = x.axes.flat();
-        const on = P.and(flatAxes.map((ci, k) => P.same(P.ref(crossed.cols[k]), P.ref(right.cols[ci]))));
-        const j = P.join('left', crossed, right, on);
-        const axisPos = new Map(flatAxes.map((ci, k) => [ci, k]));
-        const isNull = P.isNull(P.ref(present));
-        const items = x.cols.slice(0, -1).map((col, i) => {
-          if (axisPos.has(i)) {
-            const ck = P.ref(crossed.cols[axisPos.get(i)]), rk = P.ref(right.cols[i]);
-            return { name: col.name, lineage: col.lineage, t: col.t, expr: when([[isNull, ck]], rk, col.t) };
-          }
-          return { name: col.name, lineage: col.lineage, t: col.t, expr: P.ref(right.cols[i]) };
-        });
-        items.push({ name: x.cols.at(-1).name, lineage: null, t: 'bool', expr: isNull });
-        return this.fromRel(P.project(j, items), x.cols);
-      }
       case 'window': return this.windowRows(x, scope);
       case 'prefix': {
         const b = this.wrap(this.table(x.src, scope));
@@ -288,8 +218,7 @@ export class Lowerer {
       case 'withblank': {
         // VALUES, ALL: the rows, and the table's blank row when it has one.
         const r = this.table(x.src, scope).render();
-        const blank = this.blankRow(x.table, x.ctx, scope, bb => { bb.setOut(x.cols, x.lineage.map(l => bb.res.listed(l))); return bb.render(); })
-          ?? (x.ghost ? this.ghostRow(x.table, x.ctx, x.lineage, scope) : null);
+        const blank = this.blankRow(x.table, x.ctx, scope, bb => { bb.setOut(x.cols, x.lineage.map(l => bb.res.meta(l))); return bb.render(); });
         if (!blank) return this.fromRendered(r, x.cols);
         return this.fromRel(P.distinct(P.union([this.exact(r), this.exact(blank)])), x.cols);
       }
@@ -301,6 +230,7 @@ export class Lowerer {
   // The rows of a model table the filter context keeps. self: [row, cols], a row whose columns
   // are the scan's own (cols[i] its i-th), for filters that read the keys the scan is grouped by.
   scanBlock(table, ctx, scope, excluded = null, self = null) {
+    if (!this.checks) this.reads.add(table);
     const rel = this.source(table);
     const b = new Block(this, rel, table.columns.map(c => ({ name: c.name, lineage: c, t: c.type })));
     b.res = new ScanRes(this, b, table, rel, this.model.state(ctx.mods));
@@ -313,8 +243,10 @@ export class Lowerer {
   }
 
   // DAX's blank row: the row of blanks Power BI adds to a table on the one side of a
-  // relationship whose many side holds keys the table lacks (model.oneSides).
-  hasBlankRow(table) { return !this.options.assumeIntegrity && this.model.blankCapable(table); }
+  // relationship whose many side holds keys the table lacks (model.oneSides). A statement that
+  // reads one table only (a dimension listed alone) has none: knowing whether it is there takes
+  // a scan of the tables related to it (index.js compiles such a statement again without it).
+  hasBlankRow(table) { return this.options.blankRows !== false && !this.options.assumeIntegrity && this.model.blankCapable(table, this.hint); }
 
   // The blank row under the filter context, when the table has one: a block over one row of
   // NULLs, which the filters hold of as of any row, and which is there when some row of a many
@@ -327,16 +259,40 @@ export class Lowerer {
     b.res = new ScanRes(this, b, table, rel, this.model.state(ctx.mods));
     b.res.blankRow = true;
     b.where.push(...this.conds(table, ctx, b.res, scope, excluded), ...this.securityConds(table, b.res, scope), this.hasOrphans(table));
+    this.blanks = true;
     return out(b);
   }
 
-  // Whether the table has its blank row, as a condition of the row's block: the model's to say,
-  // with no test of the data. Direct Lake: the row is there whatever the keys, unless every
-  // relationship the table is the one side of (an inactive one too) relies on referential
-  // integrity (Power BI's Direct Lake models: contoso's Product has it though every sale's product
-  // is a product; tpcds's store, whose relationships rely on integrity, has none; its item, the one
-  // side of an inactive relationship that does not, has it: adv-info-blank-row-per-dimension).
-  hasOrphans(table) { return this.model.blankCapable(table) ? P.TRUE : P.FALSE; }
+  // Whether the table has its blank row: a fact of the data, the same wherever the statement
+  // asks (no filter, no security), so computed once, a definition of one row read at each place
+  // (it scans the many sides whole: a SUMMARIZECOLUMNS of several levels and measures asks it
+  // tens of times, fuzz2-0136 117).
+  hasOrphans(table) {
+    const test = this.orphans(table);
+    if (test === P.TRUE || test === P.FALSE) return test;
+    const s = this.shared(`orphans ${table.name}`, () => P.values([[test]], [P.newCol('orphans', 'bool', { nn: true })]));
+    return P.exists(P.select(s, P.ref(s.cols[0])));
+  }
+
+  // Whether the table has a blank row: a row on the many side of a relationship it is the one
+  // side of has a key it lacks (a blank key too), or that table has a blank row itself (a sale of
+  // an unknown product is in the blank category too). As at refresh: no filter, no security.
+  orphans(table, seen = new Set()) {
+    seen.add(table);
+    const parts = [];
+    this.checks++;
+    try {
+      for (const { rel, one, many } of this.model.oneSides(table)) {
+        // What the caller knows of the keys (orphans): some the table lacks, so the row is there;
+        // none, so no test of them (the many side's own blank row still counts).
+        const h = this.hint(rel, one, many);
+        if (h === true) return P.TRUE;
+        if (h !== false && !one.expr && !many.expr) parts.push(this.orphanTest(one, many));
+        if (!seen.has(many.table) && this.hasBlankRow(many.table)) parts.push(this.orphans(many.table, seen));
+      }
+    } finally { this.checks--; }
+    return parts.length ? P.or(parts) : P.FALSE;
+  }
 
   // Whether the many side `many` of a relationship holds a key its one side `one` lacks (a NULL or
   // an empty one too): a row of it that finds no row there. As at refresh: no filter, no security.
@@ -345,48 +301,23 @@ export class Lowerer {
     const mk = colOf(M, many), ok = colOf(O, one);
     return P.exists(P.select(P.join('left', M, O, P.eq(P.ref(ok), P.ref(mk))), P.isNull(P.ref(ok))));
   }
-  // The many side's first n keys (in order) the one side lacks, as text joined by U+001F; a blank
-  // key is no orphan (it reads the blank row).
-  orphanSample(one, many, n) {
-    const M = this.source(many.table), O = this.source(one.table);
-    const mk = colOf(M, many), ok = colOf(O, one);
-    const missing = P.select(P.join('left', M, O, P.eq(P.ref(ok), P.ref(mk))), P.and([P.isNull(P.ref(ok)), P.notNull(P.ref(mk))]));
-    const keys = P.distinct(P.project(missing, [{ name: 'k', expr: P.ref(mk), lineage: null, t: mk.t }]));
-    const W = P.window(keys, [], [{ name: 'n', fn: 'row_number', order: [{ expr: P.ref(keys.cols[0]), desc: false }] }]);
-    const first = P.select(W, P.cmp('le', P.ref(W.fns[0].col), { k: 'lit', v: n, t: 'int', nn: true }));
-    const text = { k: 'pop', op: 'cast', a: [P.ref(keys.cols[0])], t: 'string', nn: true, to: 'string' };
-    return P.aggregate(first, [], [{ name: 'sample', fn: 'concat', arg: text, t: 'string',
-      extra: { t: 'string', text: 'string', delim: { k: 'lit', v: '\u001f', t: 'string', nn: true }, order: [{ expr: P.ref(keys.cols[0]), desc: false }] } }]);
-  }
 
   // The orphans option's answers as one statement (index.js orphanCheck): a row of a boolean for
   // each relationship read from its many side to its one side (relSide), true where that side holds
   // a key the other lacks; one of a calculated column is not listed (it stays a test in the SQL).
   // `keep(table)`: whether a relationship's two tables are to be checked (all, by default).
-  // `only(key)`: whether that relationship is checked (factsCheck's only). With `sample`, each
-  // relationship's first `sample` keys its one side lacks (in order) too, as text joined by U+001F:
-  // a host that keeps them can test those alone against a new one side.
-  orphanCheck(keep = () => true, only = () => true, sample = 0) {
-    const rels = [], items = [], samples = [];
+  orphanCheck(keep = () => true) {
+    const rels = [], items = [];
     for (const t of this.model.tables.values()) {
       for (const { rel, one, many } of this.model.oneSides(t)) {
         if (one.expr || many.expr) continue;
         if (!keep(one.table) || !keep(many.table)) continue;
-        const side = relSide(rel, one, many);
-        if (!only(side.key)) continue;
-        items.push({ name: `o${rels.length}`, expr: this.orphanTest(one, many), by: null, cast: null });
-        if (sample) samples.push(this.orphanSample(one, many, sample));
-        rels.push(side);
+        items.push({ name: `o${items.length}`, expr: this.orphanTest(one, many), by: null, cast: null });
+        rels.push(relSide(rel, one, many));
       }
     }
-    // Each sample a one-row aggregate, beside the one row the tests are read from.
-    let src = P.oneRow();
-    samples.forEach((s, i) => {
-      src = P.join('cross', src, s);
-      items.push({ name: `sample${i}`, expr: P.ref(s.cols[0]), by: null, cast: null });
-    });
     return {
-      plan: P.output(src, items, [], this.defs),
+      plan: P.output(P.oneRow(), items, [], this.defs),
       ordered: false,
       columns: items.map(i => ({ name: i.name, dax: null, type: 'bool', lineage: null })),
       rels,
@@ -435,7 +366,7 @@ export class Lowerer {
       const two = this.model.securityPaths(f.table, table, state, rel);
       if (!two) continue;
       const path = p => p.map(t => `'${t.name}'`).join('->');
-      throw new AmbiguousSecurityPath(`DAX: join paths must form a tree, but '${f.table.name}' has two join paths to '${table.name}' under row-level security: ${path(two[0])} and ${path(two[1])}`);
+      throw semantic(`join paths must form a tree, but '${f.table.name}' has two join paths to '${table.name}' under row-level security: ${path(two[0])} and ${path(two[1])}`);
     }
   }
 
@@ -451,54 +382,8 @@ export class Lowerer {
     for (const f of ctx.filters) {
       const D = f.cols.filter(inExp);
       if (!D.length) continue;
-      if (f.kind === 'rel' && !f.base && f.idx && D.length < f.cols.length) this.jointConds(f, D, f.cols.filter(c => !inExp(c)), ctx, res, scope, state, exp, excluded, out);
-      const ghost = f.kind !== 'bind' ? this.ghostTable(table, D, state, res) : null;
-      if (ghost) {
-        const at = out.length;
-        this.condOf(f, D, table, ctx, res, scope, state, blk, out);
-        const cond = P.and(out.splice(at));
-        out.push(this.ghostCond(f, D, ghost, res, state, cond, scope));
-        continue;
-      }
-      this.condOf(f, D, table, ctx, res, scope, state, blk, out);
-    }
-    this.inboundConds(table, ctx, res, scope, excluded, exp, state, out);
-    return out;
-  }
-
-  // A table filter whose columns reach the scan partly over its expanded table (D) and partly (R)
-  // only through a table X whose filters reach it (a many-to-many relationship, or one both ways):
-  // its rows are pairs, so a row of the scan is kept where one of them holds its values of D and,
-  // on a row of X related to it, X's values of R. Each side alone is the filter's projection
-  // (narrow, inboundConds), which keeps rows no pair does (Power BI, edges sql-report/sql-where-or:
-  // Country = "France" || Color = "Red" keeps Target's rows of France, and of a brand with a red
-  // product).
-  jointConds(f, D, R, ctx, res, scope, state, exp, excluded, out) {
-    for (const name of exp.keys()) {
-      for (const e of this.model.inbound(this.model.table(name), state)) {
-        const X = e.there.table;
-        if (exp.has(X.name) || excluded?.has(X.name)) continue;
-        const reach = this.model.expand(X, state);
-        if (!R.every(c => reach.has(c.table.name))) continue;
-        const sb = this.scanBlock(X, ctx, scope, new Set([...(excluded ?? []), ...exp.keys()]));
-        const xc = [...R, e.there];
-        sb.setOut(xc.map(c => ({ name: c.name, lineage: c })), xc.map(c => sb.res.meta(c)));
-        const xs = sb.render(), fs = this.table(f.src, scope).render();
-        const at = c => fs.list[f.idx[f.cols.indexOf(c)]].expr;
-        const mm = e.rel.fromCard === 'many' && e.rel.toCard === 'many';
-        const pairs = P.join('inner', fs.rel, xs.rel, P.and(R.map((c, i) => P.same(at(c), xs.list[i].expr))));
-        const on = [...D.map(c => P.same(at(c), res.meta(c))), (mm ? P.same : P.eq)(xs.list[R.length].expr, res.meta(e.here))];
-        out.push(P.exists(P.select(pairs, P.and(on))));
-        return;
-      }
-    }
-  }
-
-  // A filter's conditions on the scan, pushed onto out.
-  condOf(f, D, table, ctx, res, scope, state, blk, out) {
-    {
       if (f.kind === 'bind') {
-        if (f.implied && ctx.filters.includes(f.implied)) return;
+        if (f.implied && ctx.filters.includes(f.implied)) continue;
         // Where one side can't be blank, = says the same as ≡ (and an engine turns a subquery
         // correlated by = into a join).
         const v = this.scalar(f.val, scope, blk);
@@ -508,122 +393,6 @@ export class Lowerer {
       } else if (f.kind === 'pred' && D.length === f.cols.length) out.push(this.scalar(f.pred, withRow(scope, f.row, res), blk));
       else out.push(this.relCond(f.kind === 'pred' ? narrow(f, D) : f, D, table, res, scope, state));
     }
-  }
-
-  // The ghost member (Direct Lake, a table on the one side of relationships that all rely on
-  // referential integrity, so with no blank row of its own): a row of the scan whose key finds no
-  // row of it (a NULL key too) still reads its columns as blanks, and Power BI's storage engine
-  // holds a filter on them as a set of its rows: = and IN, and <, <=, > and >=, leave such a row
-  // out; <> and NOT IN keep it (the set's complement); ISBLANK and = BLANK() keep it; a filter of
-  // every value of the column is no filter (tpcdssf/ri). On the relationship's own key the
-  // filter is the many side's column's, SQL's: only a test of the blank keeps it. The table T, or
-  // null when the filter is not of one such table reached through joins of the scan.
-  ghostTable(table, D, state, res) {
-    if (!(res instanceof ScanRes) || !res.block || res.blankRow || this.options.assumeIntegrity) return null;
-    const T = D[0].table;
-    if (T === table || D.some(c => c.table !== T || c.expr) || this.hasBlankRow(T)) return null;
-    const path = this.model.expand(table, state, null, true).get(T.name);
-    if (!path?.length || path.some(h => h.rel.fromCard === 'many' && h.rel.toCard === 'many')) return null;
-    // No row can miss: what the caller knows of every step's keys.
-    if (path.every(h => this.hint(h.rel, h.to, h.from) === false)) return null;
-    return { T, path };
-  }
-
-  // cond where the row finds T's row, the ghost's own truth where it does not.
-  ghostCond(f, D, { T, path }, res, state, cond, scope) {
-    res.meta(D[0]);
-    const rel = res.join(path), key = res.joinKey.get(rel);
-    if (!key) return cond;
-    const keyCol = D.some(c => path.some(h => h.to === c));
-    let g;
-    if (f.kind === 'pred' && D.length === f.cols.length) {
-      g = ghostTruth(f.pred, keyCol) ? P.TRUE : P.FALSE;
-      // A column that holds real blanks: the ghost is that blank, kept where a row of T whose
-      // column is blank is (tpcdssf ri-ghost-real-blank: ca_state < "M" keeps it; TPC-DS SF1
-      // grid-0278, promotion[p_cost] < 205.77).
-      if (g === P.FALSE && !keyCol) g = this.realBlankPasses(f, D, T, state, scope);
-    }
-    // The key's values: the ghost only in a table that tests a measure on it (FILTER(ALL(
-    // 'ship_mode'[sm_ship_mode_sk]), [Catalog Sales Quantity] > ..), TPC-DS SF1
-    // adv-r2-var-table-reused-ship-mode-filter).
-    else if (keyCol) g = ghostTable(f.src, T, keyCol, this.reachesFn(T, true)) === 'dynamic' ? this.ghostIn(f, T, scope) : P.FALSE;
-    else {
-      const t = ghostTable(f.src, T, keyCol, this.reachesFn(T, true));
-      // A table of constants: the ghost is in it where a blank is (the filter's own test).
-      if (t == null) return cond;
-      g = t === 'dynamic' ? this.ghostIn(f, T, scope) : t ? P.TRUE : P.FALSE;
-    }
-    if (g === P.FALSE) return P.and([P.notNull(key), cond]);
-    return P.or([P.and([P.notNull(key), cond]), P.and([P.isNull(key), g])]);
-  }
-
-  // Whether filter f (a predicate on T's columns D) keeps a row of T whose columns D are blank:
-  // EXISTS of one, as the ghost member reads the blank a column of real blanks holds.
-  realBlankPasses(f, D, T, state, scope) {
-    const rel = this.source(T);
-    const b = new Block(this, rel, T.columns.map(c => ({ name: c.name, lineage: c, t: c.type })));
-    b.res = new ScanRes(this, b, T, rel, state);
-    b.where.push(...D.map(c => P.isNull(b.res.meta(c))), this.scalar(f.pred, withRow(scope, f.row, b.res), b));
-    b.setOut([{ name: 'one', lineage: null }], [ir.lit(1, 'int')]);
-    return P.exists(b.render().rel);
-  }
-
-  // EXISTS of a row of table src whose columns of T are all blank.
-  blankIn(src, T, scope) {
-    const b = this.fromRendered(this.table(src, scope).render(), src.cols);
-    b.where.push(...src.cols.map((c, i) => (c.lineage?.table === T ? P.isNull(b.res.col(i)) : null)).filter(Boolean));
-    b.setOut([{ name: 'one', lineage: null }], [ir.lit(1, 'int')]);
-    return P.exists(b.render().rel);
-  }
-
-  // Tables whose rows reach T (its many sides', over relationships).
-  // sc: the aggregate's scan, whose CROSSFILTER(.., BOTH) may carry T's filter to X (TPC-DS SF1
-  // adv-mu-relationships-crossfilter-store-1: COUNTROWS('store') by the date's ghost).
-  reachesFn(T, other = false) { return (X, sc) => (X === T ? !other : this.model.expand(X, this.model.state(null), null).has(T.name) || this.crossReach(T, X, sc)); }
-  crossReach(T, X, sc) { return !!sc?.ctx?.mods && X !== T && this.model.reaches(T, X, this.model.state(sc.ctx.mods)); }
-
-  // Whether the rows of table filter f, FILTER(VALUES(T[c]), p) with p of aggregates that read
-  // rows reaching T (ghostTable 'dynamic'), hold the ghost: they are computed with it, a row of
-  // blanks, as Power BI's query grouped by T[c] has it (tpcdssf fuzz3-0039).
-  ghostIn(f, T, scope) {
-    const src = withGhost(f.src, T);
-    const b = this.fromRendered(this.table(src, scope).render(), src.cols);
-    b.where.push(...src.cols.map((c, i) => (c.lineage?.table === T ? P.isNull(b.res.col(i)) : null)).filter(Boolean));
-    b.setOut([{ name: 'one', lineage: null }], [ir.lit(1, 'int')]);
-    return P.exists(b.render().rel);
-  }
-
-  // The ghost member as a group of SUMMARIZECOLUMNS (Lowerer.ghostTable): a table with no blank
-  // row whose relationships' many sides hold keys it lacks (a NULL one too) groups those rows
-  // under blanks, as Power BI's storage engine reads the many side's keys (tpcdssf/ri, groupby):
-  // a row of blanks there when some key is missing and the filters on the table hold the ghost.
-  // Null when the table has its blank row, or cannot have the ghost.
-  ghostRow(t, kctx, cols, scope = new Map()) {
-    if (this.options.assumeIntegrity || this.hasBlankRow(t)) return null;
-    const sides = this.model.oneSides(t).filter(({ rel, one, many }) => !(rel.fromCard === 'many' && rel.toCard === 'many') && !one.expr && !many.expr && this.hint(rel, one, many) !== false);
-    if (!sides.length) return null;
-    let dyn = null;
-    for (const f of kctx.filters) {
-      if (f.cols.some(c => c.table !== t)) continue;
-      const key = f.cols.some(c => this.model.oneSides(t).some(({ one }) => one === c));
-      const ok = f.kind === 'pred' ? ghostTruth(f.pred, key) : f.kind === 'bind' ? false : ghostTable(f.src, t, key, this.reachesFn(t, true));
-      if (ok === 'dynamic') { (dyn ??= []).push(this.ghostIn(f, t, scope)); continue; }
-      // A computed table (not of constants): the ghost where a row of it is blank on t's columns.
-      if (ok === null && f.src && f.src.k !== 'rows') { (dyn ??= []).push(this.blankIn(f.src, t, scope)); continue; }
-      // A table of constants holds the ghost where it holds a blank.
-      if (ok === null ? !(f.src.rows ?? []).some(r => r.some(v => v?.k === 'lit' && v.v === null)) : !ok) return null;
-    }
-    const rel = P.values([cols.map(c => ir.lit(null, c.type))], cols.map(c => P.newCol(c.name, c.type, { lineage: c, table: t })));
-    const R = P.select(rel, P.and([P.or(sides.map(({ one, many }) => this.orphanTest(one, many))), ...(dyn ?? [])]));
-    return { rel: R, list: R.cols.map((c, i) => ({ expr: P.ref(c), lineage: cols[i], name: cols[i].name })) };
-  }
-
-  // The filters of tables whose filters reach the scan through relationships, pushed onto out.
-  inboundConds(table, ctx, res, scope, excluded, exp, state, out) {
-    // The table whose filters reach the scan over each of those edges: a CROSSFILTER that lets a
-    // table's filters in by two of them makes two paths from it, an error (a Returns row's
-    // filter reaches Sales through Product and through Date with both relationships both ways).
-    const via = new Map();
     for (const name of exp.keys()) {
       for (const e of this.model.inbound(this.model.table(name), state)) {
         const X = e.there.table;
@@ -631,17 +400,6 @@ export class Lowerer {
         const skip = new Set([...(excluded ?? []), ...exp.keys()]);
         if (!this.unsecured(() => this.scanBlock(X, ctx, scope, skip)).where.length) continue;
         this.securityTree(this.model.table(name), e.rel, state);
-        const query = state.find(s => s.rel === e.rel)?.cross !== e.rel.cross, seen = via.get(X.name);
-        if (seen && seen.name !== name && (seen.query || query)) {
-          throw new AmbiguousSecurityPath(`DAX: there are ambiguous paths between '${table.name}' and '${X.name}': '${table.name}'->'${seen.name}'->'${X.name}' and '${table.name}'->'${name}'->'${X.name}'`);
-        }
-        if (!seen) via.set(X.name, { name, query });
-        const mm0 = e.rel.fromCard === 'many' && e.rel.toCard === 'many', g = mm0 && res.paired?.get(e.rel);
-        if (g && !this.options.security?.length) {
-          const reach = new Set(this.model.expand(X, state).keys());
-          const on = ctx.filters.filter(f => f.cols.some(c => reach.has(c.table.name)));
-          if (on.every(f => f.group === g || f.kind === 'bind' && f.val.row === g)) continue;
-        }
         const sb = this.scanBlock(X, ctx, scope, skip);
         sb.setOut([{ name: 'k', lineage: null }], [sb.res.meta(e.there)]);
         const sub = sb.render(), k = sub.list[0].expr, here = res.meta(e.here);
@@ -714,43 +472,7 @@ export class Lowerer {
     // A column read through a relationship is blank for rows that match no row of its table; one
     // that may hold a NULL can be blank on both sides.
     const blanks = cols.some(c => mayHoldNull(c) || this.blankSide(table, c, state, res) && this.blankSide(f.base, c, state));
-    const own = member(cols.map(c => res.meta(c)), sub.list.map(o => o.expr), sub.rel, blanks);
-    // A cluster reaching this scan over a many-to-many relationship as well: the regular
-    // dimensions' tuple is the group's (above), and the relationship's key comes paired with them
-    // from the rows of the summarized table whose row of the many-to-many side's table is one of
-    // the group's, whatever their group (Power BI: patterns' Budget by category and month, from
-    // the sales on the group's dates; edges' Target by date, store and brand, from the sales of
-    // the group's products; the probes context-summarize-cluster-budget-* and
-    // relationships-summarize-cluster-target-*).
-    // A table filter that is no cluster pairs them from its own rows (patterns
-    // context-budget-table-filter).
-    const keysOf = M => (M.key && f.cols.includes(M.key) ? [M.key] : M.columns.filter(c => f.cols.includes(c)));
-    const links = f.base ? this.model.inbound(table, state)
-      .filter(e => e.rel.fromCard === 'many' && e.rel.toCard === 'many' && keysOf(e.there.table).length) : [];
-    if (!links.length) return own;
-    // (The pairs imply the regular tuple of a filter's own rows: no need to test both.)
-    const parts = f.group ? [own] : [];
-    for (const e of links) {
-      let S = f.src, source = [...cols, e.there];
-      if (f.group && f.whole) {
-        // The summarized table's distinct pairs and many-to-many side's keys, kept where the keys
-        // are among the group's distinct ones.
-        const keys = keysOf(e.there.table), want = [...new Set([...source, ...keys])];
-        const wr = ir.rowOf(f.whole), W = ir.distinct(ir.project(f.whole, wr, want.map(c => ir.itemOf(wr, c))));
-        const gr = ir.rowOf(f.src), G = ir.distinct(ir.project(f.src, gr, keys.map(c => ir.itemOf(gr, c))));
-        const r2 = ir.rowOf(W, 'table');
-        S = ir.filter(W, r2, { k: 'insub', e: keys.map(k => ir.col(r2, want.indexOf(k))), src: G, t: 'bool', nn: true });
-        // (Its keys are among the group's: the relationship's own test is said here, when the
-        // cluster is all that filters its table: inboundConds.)
-        (res.paired ??= new Map()).set(e.rel, f.group);
-        source = source.map(c => S.cols[want.indexOf(c)].lineage ?? c);
-      }
-      const pb = this.open(this.table(S, scope));
-      pb.setOut(source.map(c => ({ name: c.name, lineage: c })), source.map(c => pb.res.meta(c)));
-      const ps = pb.render();
-      parts.push(member([...cols, e.here].map(c => res.meta(c)), ps.list.map(o => o.expr), ps.rel, true));
-    }
-    return P.and(parts);
+    return member(cols.map(c => res.meta(c)), sub.list.map(o => o.expr), sub.rel, blanks);
   }
 
   // Values of a table's columns, unfiltered but for conditions on those columns alone
@@ -832,48 +554,34 @@ export class Lowerer {
     return this.fromList(rel, rel.cols.map((c, i) => ({ expr: P.ref(c), lineage: cols[i]?.lineage ?? c.lineage, name: c.name })), cols);
   }
   // PATH's rows (ir.paths): each key of the table and its path, the keys from its root down
-  // joined by "|". No recursion: the table's (key, parent) rows (all of them, as at refresh), and
-  // the path built by doubling. A step's rows: each key k, its ancestor a that many levels up, the
-  // keys s from a's child down to k, and whether the chain broke (a parent no row has). The next
-  // step joins the step to itself on a (shared: written once), doubling both: log2 of
-  // ir.PATH_LEVELS joins, not one a level. A row has a path when the chain ends at a blank parent
-  // within ir.PATH_LEVELS levels, unbroken.
+  // joined by "|". No recursion: the table's (key, parent) rows (all of them, as at refresh),
+  // joined to themselves level by level, ir.PATH_LEVELS levels: e0 the row, e1 its parent, e2 that
+  // one's, ... A row has a path when one of them has a blank parent (its root); the path is the
+  // keys of those present, the deepest first.
   paths(x) {
-    const r = this.unsecured(() => {
-      const s = this.scanBlock(x.key.table, EMPTY_CTX, new Map());
-      s.setOut([{ name: 'k', lineage: null }, { name: 'p', lineage: null }], [s.res.meta(x.key), s.res.meta(x.parent)]);
-      return this.exact(s.render());
-    });
-    const e = P.select(r, P.notNull(P.ref(r.cols[0])));
+    const edges = () => {
+      const r = this.unsecured(() => {
+        const s = this.scanBlock(x.key.table, EMPTY_CTX, new Map());
+        s.setOut([{ name: 'k', lineage: null }, { name: 'p', lineage: null }], [s.res.meta(x.key), s.res.meta(x.parent)]);
+        return this.exact(s.render());
+      });
+      return P.select(r, P.notNull(P.ref(r.cols[0])));
+    };
+    const e = Array.from({ length: ir.PATH_LEVELS }, edges);
+    const [k, p] = [i => P.ref(e[i].cols[0]), i => P.ref(e[i].cols[1])];
+    let rel = e[0];
+    for (let i = 1; i < ir.PATH_LEVELS; i++) rel = P.join('left', rel, e[i], P.eq(k(i), p(i - 1)));
     const str = v => ({ k: 'lit', v, t: 'string', nn: true });
-    const text = v => (x.key.type === 'string' ? v : { k: 'pop', op: 'cast', to: 'string', a: [v], t: 'string', nn: false });
+    const text = i => (x.key.type === 'string' ? k(i) : { k: 'pop', op: 'cast', to: 'string', a: [k(i)], t: 'string', nn: false });
     const cat = (a, b) => ({ k: 'pop', op: 'concat', a: [a, b], t: 'string', nn: true });
-    const I = v => ({ k: 'lit', v, t: 'int', nn: true });
-    const add = (a, b) => ({ k: 'pop', op: 'add', a: [a, b], t: 'int', nn: true });
-    let step = P.project(e, [
-      { name: 'k', expr: P.ref(e.cols[0]), t: x.key.type },
-      { name: 'a', expr: P.ref(e.cols[1]), t: x.parent.type },
-      { name: 's', expr: text(P.ref(e.cols[0])), t: 'string' },
-      { name: 'bad', expr: I(0), t: 'int' },
-    ]);
-    for (let n = 1; n < ir.PATH_LEVELS; n *= 2) {
-      const prev = step, key = `path|${x.key.table.name}|${x.key.name}|${x.parent.name}|${n}`;
-      const A = this.shared(key, () => prev), B = this.shared(key, () => prev);
-      const [ak, aa, as, abad] = A.cols.map(c => P.ref(c)), [bk, ba, bs, bbad] = B.cols.map(c => P.ref(c));
-      const j = P.join('left', A, B, P.eq(bk, aa));
-      step = P.project(j, [
-        { name: 'k', expr: ak, t: x.key.type },
-        { name: 'a', expr: ba, t: x.parent.type },
-        // (Each side's keys named once, B's blank where it has no row: an engine that writes a
-        // step where it is read, not once, would grow the path's expression twofold at each step.)
-        { name: 's', expr: cat({ k: 'pop', op: 'coalesce', a: [{ ...cat(bs, str('|')), nn: false }, str('')], t: 'string', nn: true }, as), t: 'string' },
-        // The breaks in the chain counted (a whole number, each step's named once: a boolean is
-        // written as a value naming its condition twice where an engine has no boolean type).
-        { name: 'bad', expr: add(add(abad, { k: 'case', w: [[P.and([P.notNull(aa), P.isNull(bk)]), I(1)]], e: I(0), t: 'int', nn: true }), { k: 'pop', op: 'coalesce', a: [bbad, I(0)], t: 'int', nn: true }), t: 'int' },
-      ]);
-    }
-    const [k, a, s, bad] = step.cols.map(c => P.ref(c));
-    return P.project(P.select(step, P.and([P.isNull(a), P.eq(bad, I(0))])), [{ name: 'key', expr: k, t: x.key.type }, { name: 'path', expr: s, t: 'string' }]);
+    // Halves, so that neither the condition nor the path nests ir.PATH_LEVELS deep.
+    const tree = (xs, f) => (xs.length === 1 ? xs[0] : f(tree(xs.slice(0, xs.length >> 1), f), tree(xs.slice(xs.length >> 1), f)));
+    const root = i => (i ? P.and([P.notNull(k(i)), P.isNull(p(i))]) : P.isNull(p(0)));
+    const item = i => (i ? { k: 'case', w: [[P.notNull(k(i)), cat(text(i), str('|'))]], e: str(''), t: 'string', nn: true } : text(0));
+    const levels = Array.from({ length: ir.PATH_LEVELS }, (_, i) => i);
+    const valid = tree(levels.map(root), (a, b) => P.or([a, b]));
+    const path = tree(levels.reverse().map(item), cat);
+    return P.project(P.select(rel, valid), [{ name: 'key', expr: k(0), t: x.key.type }, { name: 'path', expr: path, t: 'string' }]);
   }
 
   // A rendered block as a relation of exactly its columns, in order.
@@ -926,6 +634,18 @@ export class Lowerer {
     return { rel: w, list: r.list.slice(0, n), rn: w.fns[0].col };
   }
 
+  // TOPNSKIP: the rows whose place is after `skip`, n of them; rows equal in every column share a place.
+  topnSkip(x, scope) {
+    const rk = this.ranked(x.src, x.row, x.order, scope, 'dense_rank');
+    const b = this.fromList(rk.rel, rk.list, x.src.cols);
+    const n = this.scalar(x.n, scope, b), k = this.scalar(x.skip, scope, b);
+    const rn = P.ref(rk.rn), skip = P.coalesce(k, int(0));
+    b.where.push(P.and([P.cmp('gt', rn, skip), P.cmp('le', rn, P.add(skip, n))]));
+    b.setOut(x.cols, rk.list.map(o => o.expr));
+    b.open = false;
+    return b;
+  }
+
   // SUBSTITUTEWITHINDEX: the rows joined to the index's on the common columns, a blank matching
   // a blank, those replaced by the first matching row's place, from 0.
   subIndex(x, scope) {
@@ -965,10 +685,9 @@ export class Lowerer {
 
   // --- window functions -------------------------------------------------------------------
 
-  // The relation's rows with their number in the partition (ties broken by every column not
-  // already covered when parts ∪ order does not already uniquely determine a row), its size,
-  // and their rank: { rel, own (the relation's columns), parts, rn, n, rank, drank }.
-  numbered(x, scope, run = null) {
+  // The relation's rows with their number in the partition (ties broken by every column), its
+  // size, and their rank: { rel, own (the relation's columns), parts, rn, n, rank, drank }.
+  numbered(x, scope) {
     const b = this.wrap(this.table(x.rel, scope));
     const s2 = withRow(scope, x.row, b.res);
     const base = b.outList();
@@ -979,26 +698,15 @@ export class Lowerer {
     const own = r.list.slice(0, n).map(o => o.expr);
     const parts = r.list.slice(n + os.length).map(o => o.expr);
     const order = x.order.map((o, i) => ({ expr: r.list[n + i].expr, desc: o.desc, blanks: o.blanks, t: o.t, mode: 'term' }));
-    const covered = new Set();
-    const markCovered = e => {
-      if (e?.k === 'col' && e.row === x.row && typeof e.ref === 'number') covered.add(e.ref);
-    };
-    x.parts.forEach(markCovered);
-    x.order.forEach(o => markCovered(o.expr));
-    const uniq = uniqueColsOf(x.rel);
-    const alreadyUnique = uniq && uniq.length > 0 && uniq.every(i => covered.has(i));
-    const ties = alreadyUnique ? [] : own.filter((_, i) => !covered.has(i)).map(e => ({ expr: e, mode: 'plain' }));
-    const fullOrder = [...order, ...ties];
+    const ties = own.map(e => ({ expr: e, mode: 'plain' }));
     const w = P.window(r.rel, parts, [
-      { name: 'rn', fn: 'row_number', order: fullOrder },
+      { name: 'rn', fn: 'row_number', order: [...order, ...ties] },
       { name: 'n', fn: 'count', order: [] },
       { name: 'rank', fn: 'rank', order: order.length ? order : ties },
       { name: 'drank', fn: 'dense_rank', order: order.length ? order : ties },
-      // (run: the index of a column summed over the running/moving frame, in the numbering's order.)
-      ...(run == null ? [] : [{ name: 'run', fn: 'sum', t: run.t, a: [own[run.i]], order: fullOrder, ...(run.frame ? { frame: run.frame } : {}) }]),
     ]);
-    const [rn, cnt, rank, drank, sum] = w.fns.map(f => P.ref(f.col));
-    return { rel: w, own, parts, rn, n: cnt, rank, drank, run: sum };
+    const [rn, cnt, rank, drank] = w.fns.map(f => P.ref(f.col));
+    return { rel: w, own, parts, rn, n: cnt, rank, drank };
   }
 
   // The numbered rows that are the current row: its columns hold the outer values, and those
@@ -1016,19 +724,6 @@ export class Lowerer {
   // INDEX, OFFSET, WINDOW: the rows at the position, the offset or within the window, in the
   // current row's partition.
   windowRows(x, scope) {
-    // A running/moving sum or offset at the current row (functions/aggregate.js windowRun): its row, the sum beside it.
-    if (x.fn === 'running') {
-      const r = this.numbered(x, scope, { i: x.runArg, t: x.cols.at(-1).t, frame: x.frame });
-      const b = new Block(this, r.rel, x.cols);
-      const uniq = uniqueColsOf(x.rel);
-      const matchSet = new Set(x.match.map(m => m.i));
-      const useUniq = uniq && uniq.length > 0 && uniq.every(i => matchSet.has(i));
-      const matches = useUniq ? x.match.filter(m => uniq.includes(m.i)) : x.match;
-      for (const m of matches) b.where.push(P.same(r.own[m.i], this.scalar(m.val, scope, b)));
-      b.setOut(x.cols, [...r.own, r.run]);
-      b.open = false;
-      return b;
-    }
     const r = this.numbered(x, scope);
     let b, c = null;
     if (x.needCur) {
@@ -1058,17 +753,6 @@ export class Lowerer {
       // An absolute end: its position (0 is the first row); a relative one: from the current row.
       const end = (v, abs) => (abs ? when([[P.cmp('gt', v, int(0)), v], [P.eq(v, int(0)), int(1)]], fromEnd(v), 'int') : P.add(c, v));
       b.where.push(P.and([P.cmp('ge', rn, end(f, x.fromAbs)), P.cmp('le', rn, end(t, x.toAbs))]));
-      // Several current rows (a column with no outer value takes each of its values): the rows
-      // in any of their windows, each once, not once per window that holds it (Power BI: patterns
-      // blind20261207x47751818213-0061, [Visual Moving Avg 3M] at the total is the average of
-      // every month's sales).
-      if (x.unbound && c) {
-        b.setOut([...x.rel.cols, { name: 'rn' }, ...r.parts.map((_, i) => ({ name: `p${i}` }))], [...r.own, rn, ...r.parts]);
-        b.open = false;
-        const out = b.render();
-        const d = P.distinct(P.project(out.rel, out.list.map((o, i) => ({ name: `w${i}`, expr: o.expr }))));
-        return this.fromRel(P.project(d, x.rel.cols.map((col, i) => ({ name: col.name, expr: P.ref(d.cols[i]) }))), x.rel.cols);
-      }
     }
     b.setOut(x.rel.cols, r.own);
     b.open = false;
@@ -1099,35 +783,14 @@ export class Lowerer {
     const fusion = new Fusion(this, x.keyRow, active, x.keyCols, domain);
     this.fusions.push(fusion);
     (this.levels ??= []).push({ x, L, scope, kb, refs, active });
-    // The storage engine's terms of a sum (v * 2 + [Archive Source Rows]): the ghost's group is
-    // there when one of them is not blank there (fuzz2-0080), not the sum's other terms.
-    const extras = [];
-    if (counted.length) {
-      for (const t of this.ghostTables(x, L)) {
-        const sr = X => X !== t && this.model.expand(X, this.model.state(null), null).has(t.name);
-        const fact = X => this.model.expand(X, this.model.state(null), null).size > 1;
-        for (const it of L.items) if (!it.ignore && !blankWithoutRows(it.expr, t, sr) && !feOnly(it.expr, fact)) for (const e of seTerms(it.expr, t, sr)) extras.push({ t, e });
-        // Each expression as the ghost's group has it: an aggregate of rows that do not reach T is
-        // blank there until one of rows that do is computed before it, left to right; then it is
-        // its value (Power BI, tpcdssf ri-ghost-unrelated-*: DIVIDE(np, SUM(cs)) has SUM(cs),
-        // DIVIDE(SUM(cs), np) and SUM(cs) alone do not).
-        const reach = this.reachesFn(t);
-        L.items.forEach((it, i) => {
-          if (it.ignore) return;
-          const v = ghostVariant(it.expr, reach, { seen: false }, X => this.model.oneSides(X).length > 0);
-          if (v !== it.expr) extras.push({ t, e: v, item: i });
-        });
-      }
-    }
     let items;
-    try { items = [...L.items, ...extras.map(e => ({ expr: e.e }))].map(i => this.scalar(i.expr, s, kb)); } finally { this.fusions.pop(); this.levels.pop(); }
-    const cols = extras.length ? [...x.cols, ...extras.map((e, j) => ({ name: `ghost_${j}`, lineage: null, t: e.e.t }))] : x.cols;
+    try { items = L.items.map(i => this.scalar(i.expr, s, kb)); } finally { this.fusions.pop(); this.levels.pop(); }
     // The groups: from the fused aggregates when every expression is blank without their rows,
     // and those rows are under all the filters that decide the combinations (an expression that
     // removed one has rows of groups SUMMARIZECOLUMNS does not have); else every combination of
     // the keys' values.
     const own = rel => P.projectAs(rel, active.map((ki, j) => ({ col: keyCol.get(ki), expr: P.ref(rel.cols[j]) })));
-    let from = [], direct = null;
+    let from = [];
     // No keys: the block's one row (Block.body: its groupings of no keys are the row).
     if (!active.length) kb.from = null;
     else if (counted.length && counted.every(i => blankOnly(i.expr))) kb.from = P.values([], [...keyCol.values()]);
@@ -1136,101 +799,34 @@ export class Lowerer {
       const full = g => g.keys.length === active.length && !g.outside;
       if (supports.every(sp => sp && [...sp].every(full)) && supports.some(sp => sp.size)) {
         from = [...new Set(supports.flatMap(sp => [...sp]))];
-        if (from.length === 1 && !kb.applies.length) { direct = from[0]; kb.from = fusion.directFrom(direct, keyCol); }
-        else kb.from = own(fusion.keysOf(from));
+        kb.from = own(fusion.keysOf(from));
       } else {
         const kc = this.keyCombinations(x, L, scope);
         kb.from = P.projectAs(kc.rel, active.map(ki => ({ col: keyCol.get(ki), expr: kc.refs.get(ki) })));
       }
     }
-    fusion.finish(kb, ki => refs.get(ki), from, direct);
-    kb.setOut(cols, [
+    fusion.finish(kb, ki => refs.get(ki), from);
+    kb.setOut(x.cols, [
       ...x.keyCols.map((c, i) => (active.includes(i) ? refs.get(i) : ir.lit(L.consts?.has(i) ? L.consts.get(i) : null, c.type))),
       ...L.flags.map(f => ir.lit(f, 'bool')),
-      ...items.map((v, i) => {
-        const t = cols[x.keyCols.length + L.flags.length + i]?.t ?? v.t;
-        if (this.options.variantType && t === 'variant' && v.t !== 'variant') return ir.fn('dax_variant', [v], t);
-        return v.k === 'lit' && v.v === null ? ir.lit(null, t) : v;
-      }),
+      ...items.map((v, i) => (v.k === 'lit' && v.v === null ? ir.lit(null, x.cols[x.keyCols.length + L.flags.length + i]?.t ?? v.t) : v)),
     ]);
     let r = kb.render();
     if (counted.length) {
-      const z = this.fromRendered(r, cols), n0 = x.keyCols.length + L.flags.length;
-      const some = idx => P.or(idx.map(i => P.notNull(z.res.col(n0 + i))));
-      const all = L.items.map((it, i) => (it.ignore ? -1 : i)).filter(i => i >= 0);
-      z.where.push(some(all));
-      let blanked = false;
-      // The ghost member's group (ghostRow): there by the expressions that read a table whose
-      // rows reach the ghost (its many sides'), not by one that does not (an archive's count by
-      // store: tpcdssf fuzz2-0079), unless the table has a row of those blanks of its own.
-      for (const t of this.ghostTables(x, L)) {
-        const ks = L.active.filter(c => c.table === t).map(c => x.keyCols.indexOf(c));
-        // Power BI groups the ghost in the storage engine's aggregates by the key: an expression
-        // blank where its rows are not (an aggregate, its arithmetic, a time shift of it) shows
-        // it; one that is not (IF(ISBLANK(..), 0, ..), COALESCE, RANKX) runs over the key's values,
-        // which hold no ghost (tpcdssf fuzz-0033, fuzz-0044).
-        const sr = (X, sc) => X !== t && (this.model.expand(X, this.model.state(null), null).has(t.name) || this.crossReach(t, X, sc));
-        const kset = new Set(L.active.filter(c => c.table === t));
-        const dep = all.filter(i => blankWithoutRows(L.items[i].expr, t, sr, false, kset));
-        const terms = extras.map((e, j) => (e.t === t && e.item == null ? n0 + L.items.length + j : -1)).filter(j => j >= 0);
-
-        const needFilter = dep.length < all.length;
-        const reach = this.reachesFn(t), fact = X => this.model.expand(X, this.model.state(null), null).size > 1;
-        const keyed = agg => keyedAgg(agg, sr, kset);
-        const away = all.filter(i => feOnly(L.items[i].expr, fact) || !readsRowsOf(L.items[i].expr, reach) || !readsRowsOf(L.items[i].expr, null, new Set(), keyed));
-        const variant = new Map(extras.map((e, j) => [e, j]).filter(([e]) => e.t === t && e.item != null).map(([e, j]) => [e.item, n0 + L.items.length + j]));
-        if (!needFilter && !away.length && !variant.size) continue;
-
-        const blankKeys = P.and(ks.map(ki => P.isNull(z.res.col(ki))));
-        const real = this.unsecured(() => {
-          const sb = this.scanBlock(t, EMPTY_CTX, new Map());
-          sb.where.push(...ks.map(ki => P.isNull(sb.res.meta(x.keyCols[ki]))));
-          sb.setOut([{ name: 'one', lineage: null }], [ir.lit(1, 'int')]);
-          return sb.render().rel;
-        });
-        if (needFilter) z.where.push(P.or([P.not(blankKeys), P.exists(real), dep.length ? some(dep) : P.FALSE, ...terms.map(j => P.notNull(z.res.col(j)))]));
-        if (away.length || variant.size) {
-          blanked = true;
-          const ghost = P.and([blankKeys, P.not(P.exists(real))]), outs = z.outList().map(o => o.expr);
-          z.setOut(cols, outs.map((e, j) => (away.includes(j - n0) ? when([[ghost, ir.lit(null, e.t)]], e, e.t)
-            : variant.has(j - n0) ? when([[ghost, z.res.col(variant.get(j - n0))]], e, e.t) : e)));
-        }
-      }
-      if (extras.length) z.setOut(x.cols, z.outList().map(o => o.expr).slice(0, x.cols.length));
+      const z = this.fromRendered(r, x.cols), n0 = x.keyCols.length + L.flags.length;
+      z.where.push(P.or(L.items.map((it, i) => (it.ignore ? null : P.notNull(z.res.col(n0 + i)))).filter(Boolean)));
       r = z.render();
-      // A ghost's group whose expressions all came out blank there is not one (fuzz2-0057).
-      if (blanked) {
-        const w = this.fromRendered(r, x.cols);
-        w.where.push(P.or(all.map(i => P.notNull(w.res.col(n0 + i)))));
-        r = w.render();
-      }
     }
     return this.exact(r);
   }
 
-  // The tables of a level's keys that can have the ghost member as a group (ghostRow).
-  ghostTables(x, L) {
-    if (this.options.assumeIntegrity) return [];
-    return [...new Set(L.active.map(c => c.table))].filter(t => !this.hasBlankRow(t)
-      && this.model.oneSides(t).some(({ rel, one, many }) => !one.expr && !many.expr && this.hint(rel, one, many) !== false));
-  }
-
   // The filters that decide which values the grouping columns of table t take;
   // `of`: the filters they come from (not narrowed to t's columns).
-  // A filter of the context around reaches them as it reaches t, but not across a relationship
-  // the model makes filter both ways (many to one): Power BI lists every customer segment under a
-  // filter that leaves no product, Sales filtering Customer both ways (edges
-  // blind20261207x47740273037-0045, empty-crossfilter probes); the expressions see it.
   keyFilters(x, t, of = false) {
     const state = this.model.state(x.ctx0.mods), out = [];
-    const oneWay = Object.assign(state.map(s => (s.cross === 'both' && s.rel.cross === 'both' && !(s.rel.fromCard === 'one' && s.rel.toCard === 'one') ? { ...s, cross: 'single' } : s)), { key: `${state.key}|oneway` });
     for (const f of x.ctx0.filters) {
-      // A filter of the context on columns, as a filter table: only those of the table limit
-      // its groups, not one that reaches it from another table (Power BI: by Target[Brand]
-      // under 'Date'[Month Name] = "June", or Product[Brand] = "Contoso" across a many-to-many
-      // relationship, every brand of Target is a group; edges probes m2m-groups).
-      if (x.outer.includes(f) && f.kind === 'rel' && f.base) {
-        if (f.cols.some(c => this.model.reaches(c.table, t, oneWay))) out.push(f);
+      if (x.outer.includes(f)) {
+        if (f.cols.some(c => this.model.reaches(c.table, t, state))) out.push(f);
       } else if (f.kind === 'rel' && f.base) {
         if (f.base === t) out.push(f);
       } else {
@@ -1253,10 +849,10 @@ export class Lowerer {
     const refs = new Map();
     for (const [t, cols] of byTable) {
       const kctx = new Ctx(this.keyFilters(x, t), x.ctx0.mods);
-      const out = b => { b.setOut(cols.map(c => ({ name: c.name, lineage: c })), cols.map(c => b.res.listed(c))); b.distinct = true; return b.render(); };
+      const out = b => { b.setOut(cols.map(c => ({ name: c.name, lineage: c })), cols.map(c => b.res.meta(c))); b.distinct = true; return b.render(); };
       let part = this.exact(out(this.scanBlock(t, kctx, scope)));
       // The table's blank row, a combination of blanks, when it has one.
-      const blank = this.blankRow(t, kctx, scope, out) ?? this.ghostRow(t, kctx, cols, scope);
+      const blank = this.blankRow(t, kctx, scope, out);
       if (blank) part = P.distinct(P.union([part, this.exact(blank)]));
       cols.forEach((c, j) => refs.set(x.keyCols.indexOf(c), P.ref(part.cols[j])));
       rel = rel ? P.join('cross', rel, part) : part;
@@ -1269,16 +865,6 @@ export class Lowerer {
   // A value, over the columns of the rows in scope; an aggregate it takes is an apply on block
   // `blk` (the block whose expressions it is in).
   scalar(x, scope, blk) {
-    // A node read twice in the same scope (a variable used twice) is lowered once, so that the plan
-    // holds one node, read twice, not two copies of it.
-    if (x.k !== 'op' && x.k !== 'fn' && x.k !== 'case') return planOnly(this.scalar0(x, scope, blk));
-    const memo = (this.scalarMemo ??= new Map()).get(x);
-    if (memo && memo.scope === scope && memo.blk === blk) return memo.out;
-    const out = planOnly(this.scalar0(x, scope, blk));
-    this.scalarMemo.set(x, { scope, blk, out });
-    return out;
-  }
-  scalar0(x, scope, blk) {
     switch (x.k) {
       case 'lit': case 'param': return x;
       case 'col': {
@@ -1288,25 +874,14 @@ export class Lowerer {
       }
       case 'op': return { ...x, shared: false, a: x.a.map(v => this.scalar(v, scope, blk)) };
       case 'fn': {
-        // passes/exact.js marks compared and ranked floating-point sums as exact after sharing
-        // and belowJoins so identical measures (e.g. RANKX + outer SUMMARIZECOLUMNS) share one scan.
-        // Track inSame so groupedFirst does not shred multi-measure SWITCH inside RANKX before fuse.js.
+        // A value written twice and compared (RANKX's): its sums are added exactly.
         if (x.name === 'same') {
-          this.inSame = (this.inSame ?? 0) + 1;
-          try { return this.scalar(x.a[0], scope, blk); } finally { this.inSame--; }
+          this.exactSums++;
+          try { return this.scalar(x.a[0], scope, blk); } finally { this.exactSums--; }
         }
         return { ...x, shared: false, a: x.a.map(v => this.scalar(v, scope, blk)) };
       }
-      case 'case': {
-        const arm = v => {
-          try { return this.scalar(v, scope, blk); } catch (e) {
-            if (!(e instanceof AmbiguousSecurityPath)) throw e;
-            // Replace the forbidden arm with an error, never with an unrestricted scan.
-            return ir.fn('error', [ir.lit(e.message)], v.t);
-          }
-        };
-        return { ...x, shared: false, nativeVariant: !!this.options.variantType && x.t === 'variant', w: x.w.map(([c, v]) => [this.scalar(c, scope, blk), arm(v)]), e: arm(x.e) };
-      }
+      case 'case': return { ...x, shared: false, w: x.w.map(([c, v]) => [this.scalar(c, scope, blk), this.scalar(v, scope, blk)]), e: this.scalar(x.e, scope, blk) };
       case 'agg': return this.agg(x, scope, blk);
       case 'exists': return P.exists(this.table(x.src, scope).render().rel);
       case 'blankexists': {
@@ -1396,84 +971,6 @@ export class Lowerer {
   }
 
   // An aggregate: over its table's rows, for each row of `blk` (an apply), or GROUPBY's.
-  // MINX(VALUES(T[c]), e) and its kind, e an expression of the storage engine's aggregates
-  // grouped by T (blankWithoutRows): Power BI runs it as one query grouped by T[c] over the rows
-  // that reach T, the ghost member a group of it (tpcdssf fuzz2-0115: AVERAGEX(VALUES('store'[..]),
-  // [Store Revenue]) averages the store sales of no store too).
-  ghostIter(x) {
-    // COUNTROWS(FILTER(VALUES(T[c]), p)), p of aggregates of rows that reach T: the ghost is one
-    // of the rows p is tested on (tpcdssf fuzz3-0034, fuzz2-0077).
-    if (x.fn === 'countrows') {
-      let f = x.src;
-      while (f?.k === 'shared') f = f.src;
-      if (f?.k !== 'filter') return x;
-      let v = f.src;
-      while (v?.k === 'shared') v = v.src;
-      const t = v?.k === 'distinct' ? v.src?.src?.table : null;
-      if (!t || !valuesOf(v, t) || !this.ghostTables({}, { active: [{ table: t }] }).includes(t) || hasCase(f.pred) || !readsRowsOf(f.pred, this.reachesFn(t, true))
-        // p filtered by the row (a measure, CALCULATE: its context transition); SUM(..) alone is the
-        // same for every value and does not iterate the ghost (tpcdssf ri-ghost-filter-count).
-        || !ir.rowRefs(f.pred, f.row.id).size) return x;
-      const m = (this.ghostIters ??= new WeakMap());
-      if (!m.has(x)) { m.set(x, { ...x, src: withGhost(x.src, t) }); ghostRows.add(f.row); }
-      return m.get(x);
-    }
-    if (!['min', 'max', 'sum', 'avg', 'count'].includes(x.fn) || !x.arg) return x;
-    let src = x.src;
-    while (src?.k === 'shared') src = src.src;
-    if (src?.k !== 'distinct' || src.src?.k !== 'project' || src.src.src?.k !== 'scan') return x;
-    const sc = src.src.src, t = sc.table;
-    if (!t || !src.cols.every(c => c.lineage?.table === t) || !this.ghostTables({}, { active: [{ table: t }] }).includes(t)) return x;
-    // Its body the storage engine's alone: no IF (the formula engine's, over the values it holds:
-    // tpcdssf fuzz2-0095).
-    // Loose: a sum one of whose terms is (v * 2 + [Archive Source Rows]: TPC-DS SF1 fuzz2-0105).
-    if (hasCase(x.arg) || !blankWithoutRows(x.arg, t, X => X !== t && this.model.expand(X, this.model.state(null), null).has(t.name), true)) return x;
-    const m = (this.ghostIters ??= new WeakMap());
-    if (!m.has(x)) { m.set(x, { ...x, src: { ...ir.withBlank(src, t, sc.ctx), ghost: true } }); if (x.row) ghostRows.add(x.row); }
-    return m.get(x);
-  }
-
-  // FILTER(VALUES(T[c]), p) and FILTER(CROSSJOIN(VALUES(T[c]), VALUES(U[d]), ..), p), p a measure's
-  // (filtered by the row: its context transition) of rows that reach T: Power BI tests p on T's
-  // ghost member too, as one of T's values (tpcdssf probe ri-ghost-filter-table).
-  ghostCross(x) {
-    let c = x.src;
-    while (c?.k === 'shared') c = c.src;
-    if (hasCase(x.pred) || !ir.rowRefs(x.pred, x.row.id).size) return x.src;
-    // FILTER(VALUES(T[c]), p) alone too (tpcdssf probe ri-ghost-filter-table, asked of a model
-    // published again: its blank state).
-    const t1 = c?.k === 'distinct' ? c.src?.src?.table : null;
-    if (t1 && valuesOf(c, t1)) {
-      if (!this.ghostTables({}, { active: [{ table: t1 }] }).includes(t1) || !readsRowsOf(x.pred, this.reachesFn(t1, true))) return x.src;
-      const m = (this.ghostCrosses ??= new WeakMap());
-      if (!m.has(x)) { m.set(x, withGhost(c, t1)); ghostRows.add(x.row); }
-      return m.get(x);
-    }
-    if (c?.k !== 'cross' || c.srcs.length < 2) return x.src;
-    const of = s => { while (s.k === 'shared' || s.k === 'withblank') s = s.src; return s.k === 'distinct' ? s.src?.src?.table : null; };
-    const ts = c.srcs.map(of);
-    if (new Set(ts.filter(Boolean)).size < 2) return x.src;
-    let any = false;
-    const srcs = c.srcs.map((s, i) => {
-      const t = ts[i];
-      if (!t || !valuesOf(s, t) || !this.ghostTables({}, { active: [{ table: t }] }).includes(t) || !readsRowsOf(x.pred, this.reachesFn(t, true))) return s;
-      any = true;
-      return withGhost(s, t);
-    });
-    if (!any) return x.src;
-    const m = (this.ghostCrosses ??= new WeakMap());
-    if (!m.has(x)) { m.set(x, { ...c, srcs }); ghostRows.add(x.row); }
-    return m.get(x);
-  }
-
-  // Whether aggregate x iterates VALUES of a table's key column.
-  overKey(x) {
-    let v = x.src;
-    while (v?.k === 'shared') v = v.src;
-    const t = v?.k === 'distinct' ? v.src?.src?.table : null;
-    return !!t && v.cols.every(c => c.lineage?.table === t && this.model.oneSides(t).some(({ one }) => one === c.lineage));
-  }
-
   agg(x, scope, blk) {
     if (x.src.k === 'currentgroup') {
       if (!this.grouping) throw semantic('CURRENTGROUP() is only valid in an aggregate inside GROUPBY');
@@ -1490,12 +987,6 @@ export class Lowerer {
     // The same aggregate (the same node: a measure an expression names more than once, a
     // calculation item's SELECTEDMEASURE in several items) for the same rows in scope: computed
     // once.
-    // At the top (no row around it, ROW's), as in a row: over VALUES, ALL or DISTINCT of a column
-    // of T, MINX, MAXX and COUNTROWS(FILTER(.., p)) go over T's ghost member too; SUMX, AVERAGEX
-    // and COUNTX over T's key do not, over any other column they do (tpcdssf probes
-    // ri-ghost-top-matrix-measure, -calculate, -filtered; TPC-DS SF1
-    // adv-mu-check-average-fixed-decimal-half-1: AVERAGEX(VALUES('store'[s_store_sk]), ..) of 12).
-    if (scope.size || !['sum', 'avg', 'count'].includes(x.fn) || !this.overKey(x)) x = this.ghostIter(x);
     const memo = blk.memo ??= new Map(), seen = memo.get(x);
     const exact = this.exactSums > 0;
     if (seen && seen.scope === scope && seen.exact === exact) return seen.v;
@@ -1572,7 +1063,7 @@ export class Lowerer {
 
   groupedFirst(b, a, col, table) {
     const OVER = { sum: 'sum', min: 'min', max: 'max', count: 'sum', countrows: 'sum', count0: 'sum' };
-    if (this.inSame || !OVER[a.fn] || a.extra?.exact || a.extra?.k || a.extra?.delim || b.distinct || b.qualify || b.applies.length || b.from?.k !== 'scan') return null;
+    if (!OVER[a.fn] || a.extra?.exact || a.extra?.k || a.extra?.delim || b.distinct || b.qualify || b.applies.length || b.from?.k !== 'scan') return null;
     const base = new Set(b.from.cols);
     const own = e => { const r = scalarReads(e); return !r.query && [...r.cols].every(c => base.has(c)); };
     if (a.arg && !own(a.arg)) return null;
@@ -1662,8 +1153,7 @@ export class Lowerer {
       extra.delim = this.scalar(x.a[0], scope, b);
       extra.order = (x.order ?? []).map(o => ({ expr: this.scalar(o.expr, scope, b), desc: o.desc }));
       extra.text = x.arg.t;
-    } else if (x.fn === 'ordered_sum') extra.order = x.order.map(o => ({ expr: this.scalar(o.expr, scope, b), desc: o.desc }));
-    else if (/^pctx?_/.test(x.fn)) extra.k = this.scalar(x.a[0], scope, b);
+    } else if (/^pctx?_/.test(x.fn)) extra.k = this.scalar(x.a[0], scope, b);
     return { fn: x.fn, arg, extra };
   }
 }
@@ -1724,9 +1214,7 @@ class Fusion {
       let part = lw.exact(out(lw.isolated(() => lw.scanBlock(t, dom, new Map()))));
       // The table's blank row too, when it has one: a group of blanks has its mapping as any other
       // (the blank store's dates a year back are every store's).
-      // Or its ghost member (Lowerer.ghostRow): the rows of no row of it are a group of blanks
-      // too (tpcdssf fuzz-0075).
-      const blank = lw.isolated(() => lw.blankRow(t, dom, new Map(), out)) ?? lw.isolated(() => lw.ghostRow(t, dom, is.map(i => this.keyCols[i])));
+      const blank = lw.isolated(() => lw.blankRow(t, dom, new Map(), out));
       if (blank) part = P.distinct(P.union([part, lw.exact(blank)]));
       is.forEach((i, j) => kcol.set(i, part.cols[j]));
       D = D ? P.join('cross', D, part) : part;
@@ -1867,9 +1355,6 @@ class Fusion {
       // (None of them: the filter is the same for every group, the stores' under catalog sales.)
       const refs = all.filter(i => used.has(i));
       if (!outerIds.length && all.length && !refs.length) continue;
-      // (One that reads the group where its keys are not to be found, in a window's current rows
-      // under a context of its own: not the scan's columns, the group's.)
-      if (free.has(kid) && !all.length) return null;
       if (!outerIds.length && refs.every(i => keys.has(i))) { readsKeys = true; continue; }
       // The column the mapping is on: the filter's one column, or the key of the one table whose
       // columns it holds (FILTER(ALL('Date'), ...): the key says which row).
@@ -1896,12 +1381,6 @@ class Fusion {
         for (const e of lw.model.inbound(lw.model.table(name), state)) if (e.there.table === X) edge ??= e;
       }
       if (!edge) return null;
-      // A table filter on columns of both sides (TechnologyType || State, the key's table reaching
-      // the regions both ways) pairs them: the key's pairs below would hold its projection on the
-      // key's side only, so each group is computed apart, the pairs kept (conds, jointConds; Power
-      // BI: aac or-groups probes).
-      const reachX = lw.model.expand(X, state, new Set(exp.keys()));
-      if (rest.some(f => f.kind === 'rel' && !f.base && f.cols.some(c => exp.has(c.table.name)) && f.cols.some(c => !exp.has(c.table.name) && reachX.has(c.table.name)))) return null;
       lw.securityTree(edge.here.table, edge.rel, state);
     }
     if (this.mappedOnly && !mapped.length) return null;
@@ -1946,19 +1425,13 @@ class Fusion {
       // A key the scan is grouped by already is the mapping's too: the same value. One it is
       // not grouped by is the mapping's.
       const on = [...cs.map((y, j) => (mayHoldNull(y) ? P.key(m.vs[j], here[j]) : P.eq(m.vs[j], here[j]))), ...joinOuter];
-      for (const [j, i] of refs.entries()) {
-        // (A key the scan holds neither as its column nor from a mapping: none to join the
-        // mapping on here; the aggregate is not fused (patterns blind20261206x47654918857-0048,
-        // LASTDATE's dates by day name under the categories of each day name).)
+      refs.forEach((i, j) => {
         if (keys.has(i)) on.push(P.key(m.k[j], keyExpr.get(i) ?? lw.isolated(() => block.res.meta(this.keyCols[i]))));
         else { keys.add(i); keyExpr.set(i, m.k[j]); }
-      }
+      });
       block.late.push({ kind: 'inner', rel: m.rel, on: P.and(on), mapping: true });
     }
     const keyList = [...keys].sort((a, b) => a - b);
-    // A key the scan's row does not reach (a calculated column of Product, a Budget scan mapped to
-    // Category by TREATAS): not fused, the aggregate is its own.
-    if (keyList.some(i => !keyExpr.has(i) && !lw.isolated(() => block.res.reaches(this.keyCols[i])))) return null;
     const keyExprs = lw.isolated(() => [...keyList.map(i => keyExpr.get(i) ?? block.res.meta(this.keyCols[i])), ...outer.map(o => block.res.meta(o.col)), ...byOuter.map(o => o.expr)]);
     const c = canon(block.body(), true);
     const outerSig = [...outer.map(o => `${o.col.table.name}.${o.col.name}=${text(o.val, new Map())}`), ...byOuter.map(o => `~${text(o.val, new Map())}`)].join(',');
@@ -1966,10 +1439,7 @@ class Fusion {
     const keyed = keyList.length > 0, nullEmpty = NULL_EMPTY.has(x.fn);
     // A group whose aggregates differ in their conditions has the rows of any of them: an
     // aggregate that is not blank over no rows does not join it.
-    // A group an aggregate under other conditions joined (its scan keeps fewer rows' conditions,
-    // the others a CASE WHEN in each argument's) takes only aggregates a CASE's NULL leaves as they
-    // are: not DISTINCTCOUNT, which counts a blank (a row the CASE drops) as a value.
-    let g = this.groups.find(y => y.sig === sig && !(y.mixed && !nullEmpty) && !(y.conditional && !MERGES.has(x.fn))), conds = null;
+    let g = this.groups.find(y => y.sig === sig && !(y.mixed && !nullEmpty)), conds = null;
     if (!g && !readsKeys && !edge && !outer.length && !byOuter.length && !mapped.length && MERGES.has(x.fn) && (!keyed || nullEmpty)) {
       // An aggregate over another scan of the same tables by the same keys is that scan's, over
       // the rows its own conditions on the joined tables keep: one scan for both, its conditions
@@ -1984,9 +1454,7 @@ class Fusion {
         if (!c) continue;
         g = y;
         conds = c;
-        const differ = c.length !== g.block.where.length || c.some(x2 => !g.block.where.includes(x2));
-        if (differ) g.conditional = true;
-        if (keyed && differ) g.mixed = true;
+        if (keyed && (c.length !== g.block.where.length || c.some(x2 => !g.block.where.includes(x2)))) g.mixed = true;
         break;
       }
     }
@@ -2003,7 +1471,7 @@ class Fusion {
     if (!this.domain.every(d => S.ctx.filters.includes(d)) || mapped.length) g.outside = true;
     lw.fusedIn.set(x, g);
     const parts = lw.isolated(() => lw.aggParts(x, withRow(new Map(), x.row, g.block.res), g.block));
-    const M = new Map(); M.deep = true; const T = e => (e ? text(e, M) : '');
+    const M = new Map(), T = e => (e ? text(e, M) : '');
     const e = parts.extra ?? {};
     const key = [parts.fn, T(parts.arg), e.t, e.exact, e.text, T(e.delim), T(e.k), (e.order ?? []).map(o => `${T(o.expr)} ${o.desc}`).join(','), conds.map(T).sort().join(' AND ')].join('|');
     let a = g.aggs.find(y => y.key === key);
@@ -2023,80 +1491,7 @@ class Fusion {
   // The scan keeps the conditions every aggregate has; an aggregate's others are a CASE WHEN in
   // its argument (COUNTROWS a count of CASE WHEN q THEN 1).
   relOf(g) {
-    if (!this.scansShared) { this.scansShared = true; this.shareScans(); }
-    if (!g.rel) g.rel = this.rollUp(g) ?? this.relOf1(g);
-    this.finer(g);
-    return g.rel;
-  }
-
-  // A group is read off another level's (a subtotal's sums off the detail's groups, the total's
-  // off either): the same table under the same conditions, grouped by keys that are some of the
-  // other's, its aggregates the other's sums, counts, minima and maxima, added up again. The
-  // other's grouping is then read twice, one definition (passes/share.js): one scan of the
-  // table for the levels of a SUMMARIZECOLUMNS where each level was one.
-  rollUp(h) {
-    const R = this.rolled(h);
-    if (!R) return null;
-    for (const g of this.lw.finerGroups ?? []) {
-      const G = this.rolled(g);
-      if (!G || G.table !== R.table || G.conds !== R.conds || free(g.rel).size) continue;
-      const ki = R.keys.map(k => G.keys.indexOf(k));
-      const ai = R.aggs.map(a => G.aggs.indexOf(a));
-      if (ki.some(i => i < 0) || ai.some(i => i < 0) || R.keys.length >= G.keys.length) continue;
-      const OVER = { sum: 'sum', min: 'min', max: 'max', count: 'sum', countrows: 'sum' };
-      const rel = this.lw.shared(g, () => clone(g.rel).rel);
-      const n = g.keyExprs.length;
-      return P.aggregate(rel, ki.map((i, j) => ({ name: `g${j}`, expr: P.ref(rel.cols[i]) })),
-        h.aggs.map((a, j) => ({ col: a.col, fn: OVER[a.fn], arg: P.ref(rel.cols[n + ai[j]]), extra: { ...a.extra, t: a.col.t } })));
-    }
-    return null;
-  }
-
-  // Group g as rollUp compares it, or null: its table, its conditions, its keys and its aggregates
-  // as text, a column named by its model column and the joins that reach it (two joins to one
-  // table are two names).
-  rolled(g) {
-    if (g.rolledAs !== undefined) return g.rolledAs;
-    const OVER = new Set(['sum', 'min', 'max', 'count', 'countrows']);
-    const b = g.block;
-    const ok = b.from?.k === 'scan' && !b.applies.length && !b.late.length && !b.distinct && !b.qualify && !g.outer.length
-      && b.joins.every(j => !free(j.rel).size) && g.keyExprs.every(e => e.k === 'ref')
-      && g.aggs.every(a => OVER.has(a.fn) && !a.extra?.exact && !a.extra?.k && !a.extra?.delim && !a.extra?.order?.length);
-    if (!ok) return (g.rolledAs = null);
-    const names = new Map();
-    names.deep = true;
-    for (const c of b.from.cols) names.set(c, `F.${c.lineage?.name ?? c.name}`);
-    for (const j of b.joins) {
-      const own = canon(j.rel);
-      const at = new Map(own.ids);
-      at.deep = true;
-      for (const c of scalarReads(j.on).cols) if (!own.ids.has(c)) { if (!names.has(c)) return (g.rolledAs = null); at.set(c, names.get(c)); }
-      const jn = `${own.key}|${j.kind}|${text(j.on, at)}`;
-      own.cols.forEach((c, i) => names.set(c, `J(${jn})#${i}`));
-    }
-    const T = e => text(e, names);
-    if (g.keyExprs.some(e => !names.has(e.col))) return (g.rolledAs = null);
-    const common = b.where.filter(c => g.aggs.every(a => a.conds.includes(c)));
-    const commonSet = new Set(common);
-    return (g.rolledAs = {
-      table: g.sig.split('|').slice(0, 2).join('|'),
-      conds: common.map(T).sort().join(' AND '),
-      keys: g.keyExprs.map(T),
-      aggs: g.aggs.map(a => {
-        const ownC = a.conds.filter(c => !commonSet.has(c)).map(T).sort().join(' AND ');
-        return `${a.fn}|${a.arg ? T(a.arg) : ''}|${JSON.stringify(a.extra ?? {})}|${ownC}`;
-      }),
-    });
-  }
-
-  // A group another level can read off (rollUp): its grouping is built, and reads no row around it.
-  finer(g) {
-    if (!this.rolled(g) || free(g.rel).size) return;
-    const list = (this.lw.finerGroups ??= []);
-    if (!list.includes(g)) list.push(g);
-  }
-
-  relOf1(g) {
+    if (g.rel) return g.rel;
     const common = g.block.where.filter(c => g.aggs.every(a => a.conds.includes(c)));
     const owns = g.aggs.map(a => a.conds.filter(c => !common.includes(c)));
     g.block.where = common;
@@ -2106,151 +1501,10 @@ class Fusion {
       if (a.fn === 'countrows') return { col: a.col, fn: 'count', arg: when([[q, ir.lit(1, 'int')]], ir.lit(null, 'int'), 'int'), extra: { t: 'int' } };
       return { col: a.col, fn: a.fn, arg: when([[q, a.arg]], ir.lit(null, a.arg.t), a.arg.t), extra: a.extra };
     });
-    const below = this.belowJoins(g, owns);
+    const below = owns.some(o => o.length) ? null : this.belowJoins(g);
     if (!below) this.semis(g);
     g.rel = below ?? (owns.some(o => o.length) ? null : this.belowMappings(g, aggs)) ?? P.aggregate(g.block.body(), g.keyExprs.map((e, j) => ({ name: `g${j}`, expr: e })), aggs);
     return g.rel;
-  }
-
-  // Groups of one table's rows that differ only in a mapping (the dates of the period a year back,
-  // the year to date) or in conditions on tables joined to its one side: one grouping of the scan's
-  // rows for all of them (a definition), by the columns their keys, mappings and own conditions
-  // read, and each group read off it: joined to its mapping, its own conditions, grouped again
-  // (sums of sums, the minimum of minima, counts added up). One scan of the table where each group
-  // was a scan of its own. The shared grouping is by the keys every group has, and by columns of a
-  // joined table that one of them names a row of (a date: its quarter and year are no more groups
-  // than its dates), never more. Its rows are those some group keeps: the scan's conditions every
-  // group has, and a key of a joined table one of the rows each group keeps (the union of their
-  // dates).
-  shareScans() {
-    const OVER = { sum: 'sum', min: 'min', max: 'max', count: 'sum', countrows: 'sum' };
-    const lw = this.lw;
-    const fit = g => {
-      const b = g.block;
-      return !g.rel && b.from?.k === 'scan' && !b.applies.length && !b.distinct && !b.qualify && !g.outer.length
-        && b.joins.every(j => j.kind === 'left' && !free(j.rel).size)
-        && b.late.every(j => j.mapping && j.kind === 'inner' && !free(j.rel).size)
-        && g.aggs.every(a => OVER[a.fn] && !a.extra?.exact && !a.extra?.k && !a.extra?.delim && !a.extra?.order?.length
-          && a.conds.length === b.where.length && a.conds.every(c => b.where.includes(c)));
-    };
-    const parts = new Map();
-    for (const g of this.groups) {
-      if (!fit(g)) continue;
-      const k = g.sig.split('|').slice(0, 2).join('|');
-      if (!parts.has(k)) parts.set(k, []);
-      parts.get(k).push(g);
-    }
-    for (const G of parts.values()) if (G.length > 1) this.shareScan(G, OVER);
-  }
-
-  shareScan(G, OVER) {
-    const lw = this.lw;
-    const unique = c => !!c.lineage && (c.lineage.unique || c.lineage.table?.key === c.lineage);
-    const { rel: from } = clone(G[0].block.from);
-    const base = new Set(from.cols);
-    const joins = [], joinOf = new Map(), ownerOf = new Map();
-    // Each group's columns as the shared scan's (its own joins as the shared ones: the same table
-    // joined the same way is one join).
-    const M = G.map(g => {
-      const m = new Map();
-      for (const c of g.block.from.cols) {
-        const to = from.cols.find(x => x.lineage === c.lineage);
-        if (!to) return null;
-        m.set(c, to);
-      }
-      for (const j of g.block.joins) {
-        const own = canon(j.rel);
-        const ids = new Map(own.ids);
-        for (const c of scalarReads(j.on).cols) {
-          if (own.ids.has(c)) continue;
-          if (!m.has(c)) return null;
-          ids.set(c, `B${m.get(c).id}`);
-        }
-        const sig = `${own.key}|${j.kind}|${text(j.on, ids)}`;
-        let e = joinOf.get(sig);
-        if (!e) {
-          const { rel, map } = clone(j.rel);
-          const on = subst(subst(j.on, map), m);
-          e = { kind: j.kind, rel, on, cols: canon(rel).cols };
-          joins.push(e);
-          joinOf.set(sig, e);
-          for (const c of rel.cols) ownerOf.set(c, e);
-        }
-        own.cols.forEach((c, i) => m.set(c, e.cols[i]));
-      }
-      return m;
-    });
-    if (M.some(m => !m)) return;
-    // An expression of group i as the shared scan's, or null when it reads what is not (the level's
-    // keys, a row around it). A mapping's columns stay its own.
-    const tx = (i, e) => {
-      const late = new Set(G[i].block.late.flatMap(j => j.rel.cols));
-      if ([...scalarReads(e).cols].some(c => !M[i].has(c) && !late.has(c))) return null;
-      return subst(e, M[i]);
-    };
-    const T = e => text(e, new Map());
-    const conds = G.map((g, i) => g.block.where.map(c => tx(i, c)));
-    if (conds.some(cs => cs.some(c => !c))) return;
-    const common = conds[0].filter(c => conds.every(cs => cs.some(d => T(d) === T(c))));
-    const own = conds.map(cs => cs.filter(c => !common.some(d => T(d) === T(c))));
-    const keyExprs = G.map((g, i) => g.keyExprs.map(e => tx(i, e)));
-    const ons = G.map((g, i) => g.block.late.map(j => tx(i, j.on)));
-    const args = G.map((g, i) => g.aggs.map(a => (a.arg ? tx(i, a.arg) : null)));
-    if ([...keyExprs, ...ons].some(es => es.some(e => !e)) || G.some((g, i) => g.aggs.some((a, k) => a.arg && !args[i][k]))) return;
-    const mine = c => base.has(c) || ownerOf.has(c);
-    const readsOf = es => new Set(es.flatMap(e => [...scalarReads(e).cols].filter(mine)));
-    // The keys: every group's, then the columns of a joined table one group names a row of.
-    const keysOf = G.map((g, i) => readsOf(keyExprs[i]));
-    const everyone = [...keysOf[0]].filter(c => keysOf.every(s => s.has(c)));
-    const all = new Set([...keysOf.flatMap(s => [...s]), ...G.flatMap((g, i) => [...readsOf([...ons[i], ...own[i]])])]);
-    const extra = [...all].filter(c => !everyone.includes(c));
-    const named = new Set(extra.filter(c => ownerOf.has(c) && unique(c)).map(c => ownerOf.get(c)));
-    if (extra.some(c => !ownerOf.has(c) || !named.has(ownerOf.get(c)))) return;
-    if (own.some(cs => cs.some(c => scalarReads(c).query))) return;
-    // Its rows: the conditions all have, as semi-joins too (the keys of a joined table they keep),
-    // and, on a key of the scan's own that every group keeps only some of, the union of those.
-    const semis = [];
-    const covered = new Set();
-    for (const c of common) {
-      const s = keptOf(lw, joins, base, c);
-      if (s) { semis.push(s); covered.add(s.on.a[0].col); }
-    }
-    const per = G.map((g, i) => {
-      const out = new Map();
-      const gbase = new Set(g.block.from.cols);
-      const add = s => { if (!s) return; const fk = M[i].get(s.on.a[0].col); if (fk && !covered.has(fk) && !out.has(fk)) out.set(fk, s); };
-      for (const j of g.block.late) add(memberOf(lw, g.block.joins, gbase, j.rel, j.on));
-      for (const c of g.block.where) add(keptOf(lw, g.block.joins, gbase, c));
-      return out;
-    });
-    for (const fk of per[0].keys()) {
-      if (!per.every(p => p.has(fk))) continue;
-      const rels = per.map(p => p.get(fk).rel);
-      const u = P.distinct(P.union(rels.map(r => P.project(r, [{ name: r.cols[0].name, expr: P.ref(r.cols[0]), t: r.cols[0].t }]))));
-      semis.push({ kind: 'inner', rel: u, on: P.eq(P.ref(fk), P.ref(u.cols[0])) });
-    }
-    let r = from;
-    for (const j of [...semis, ...joins]) r = P.join(j.kind, r, j.rel, j.on);
-    if (common.length) r = P.select(r, P.and(common));
-    const keys = [...all];
-    const aggs = [], at = G.map(() => []);
-    G.forEach((g, i) => g.aggs.forEach((a, k) => {
-      const sig = `${a.fn}|${args[i][k] ? T(args[i][k]) : ''}|${JSON.stringify(a.extra ?? {})}`;
-      let n = aggs.findIndex(x => x.sig === sig);
-      if (n < 0) { n = aggs.length; aggs.push({ sig, name: a.col.name, t: a.col.t, fn: a.fn, arg: args[i][k], extra: a.extra }); }
-      at[i][k] = n;
-    }));
-    const B = P.aggregate(r, keys.map(c => ({ name: c.name, expr: P.ref(c), lineage: c.lineage })), aggs);
-    const key = `scan|${canon(B, true).key}`;
-    G.forEach((g, i) => {
-      const s = lw.shared(key, () => B);
-      const sm = new Map(keys.map((c, k) => [c, s.cols[k]]));
-      let x = s;
-      g.block.late.forEach((j, k) => { x = P.join(j.kind, x, j.rel, subst(ons[i][k], sm)); });
-      if (own[i].length) x = P.select(x, P.and(own[i].map(c => subst(c, sm))));
-      g.rel = P.aggregate(x, keyExprs[i].map((e, j) => ({ name: `g${j}`, expr: subst(e, sm) })),
-        g.aggs.map((a, k) => ({ col: a.col, fn: OVER[a.fn], arg: P.ref(s.cols[keys.length + at[i][k]]), extra: { ...a.extra, t: a.col.t } })));
-    });
   }
 
   // The semi-joins of group g's scan (joins to the keys of a table joined to its one side that its
@@ -2293,10 +1547,6 @@ class Fusion {
     if (!above.length) return null;
     const mine = new Set(above.flatMap(j => j.rel.cols));
     const readsAbove = e => [...scalarReads(e).cols].some(c => mine.has(c));
-    // (A join left below that reads a mapping kept above, a second mapping on the key the first
-    // gives (LASTDATE's dates by day name under the categories of each day name: patterns
-    // blind20261206x47654918857-0048): not grouped below them.)
-    if (b.late.some(j => !above.includes(j) && readsAbove(j.on))) return null;
     let r = b.from;
     for (const j of b.joins) r = P.join(j.kind, r, j.rel, j.on);
     for (const j of b.late) if (!above.includes(j)) r = P.join(j.kind, r, j.rel, j.on);
@@ -2337,40 +1587,21 @@ class Fusion {
     try {
       conds = lw.isolated(() => [...lw.conds(S.table, new Ctx(rest, S.ctx.mods), res, new Map()), ...lw.securityConds(S.table, res, new Map())]);
     } catch (err) { if (err.code === 'SEMANTIC') return undo(); throw err; }
-    const made = new Set([...b.from.cols, ...[...b.joins, ...b.applies, ...b.late].flatMap(j => j.rel.cols), ...b.where.flatMap(c => [...scalarReads(c).cols])]);
-    const isMemberSemi = c => conjuncts(c).every(t => !existsOf(t).length
-      || (t.k === 'exists' && t.member && [...free(t.rel)].every(col => made.has(col))));
-    if (b.applies.length > applies || conds.some(c => !isMemberSemi(c) && (h.keys.length ? existsOf(c).some(r => free(r).size > 0) : scalarReads(c).query))) return undo();
-    // A condition that reads a column the block neither makes nor reads already (a VAR's value
-    // made in the aggregate's own block, computed once and shared, aac's [Capacity factor]
-    // beside [Capture price]): not this block's to test.
-    if (conds.some(c => [...scalarReads(c).cols].some(x => !made.has(x)))) return undo();
-    const ids = canon(b.body(), true).ids; ids.deep = true; const T = c => text(c, ids);
+    if (b.applies.length > applies || conds.some(c => scalarReads(c).query)) return undo();
+    const ids = canon(b.body(), true).ids, T = c => text(c, ids);
     const theirs = new Map(b.where.map(c => [T(c), c]));
     const out = [...new Map(conds.map(c => [T(c), theirs.get(T(c)) ?? c])).values()];
-    // If the incoming aggregate uses a correlated member semi-join (e.g. PY Sales / DATESBETWEEN)
-    // and would drop an existing selective WHERE condition from h (e.g. SQLBI 25 Year IN (2019,2020)
-    // or SQLBI 41 H1 DATESBETWEEN), do not fuse: fusing would turn two selective scans into a full
-    // unpruned scan of the fact table. (SQLBI 16 has empty b.where, so it still fuses into 1 scan.)
-    if (out.some(c => existsOf(c).some(r => free(r).size > 0)) && !b.where.every(c => out.includes(c))) return undo();
     const base = new Set(b.from.cols);
     const ownOnly = cs => cs.filter(c => [...scalarReads(c).cols].every(x => base.has(x))).map(T).sort().join(' AND ');
-    // If h already scans the full base table (no base-only WHERE), merging a filtered aggregate
-    // via CASE WHEN loses no row-skipping and eliminates an entire redundant fact scan (e.g. SQLBI 16).
-    const hOwn = ownOnly(b.where);
-    if (hOwn && ownOnly(out) !== hOwn) return undo();
+    if (ownOnly(out) !== ownOnly(b.where)) return undo();
     return out;
   }
 
   // The groups joined to the level's block kb (a key's value there: keyOf(i)). Those in `from`
-  // (the level's keys come from them) are definitions, read there too. `direct` is a single
-  // driving group already used as kb.from (its keys and aggregates are columns of kb.from).
-  finish(kb, keyOf, from = [], direct = null) {
+  // (the level's keys come from them) are definitions, read there too.
+  finish(kb, keyOf, from = []) {
     for (const g of this.groups) {
-      if (g === direct) continue;
-      // (A group another level may read off is read as a definition too: read once, it is written
-      // in place again, passes/inline.js.)
-      if (from.includes(g) || (g.keys.length && this.rolled(g) && !free(this.relOf(g)).size)) {
+      if (from.includes(g)) {
         // The columns of the grouping are its aggregates': each read of the definition reads them.
         const rd = this.lw.shared(g, () => clone(this.relOf(g)).rel);
         const n = g.keys.length;
@@ -2384,17 +1615,6 @@ class Fusion {
       if (!g.keys.length) kb.joins.push({ kind: 'cross', rel, on: null });
       else kb.joins.push({ kind: 'left', rel, on: P.and(g.keys.map((ki, j) => P.key(P.ref(rel.cols[j]), keyOf(ki)))) });
     }
-  }
-
-  // A single driving group used directly as the level's source: its GROUP BY keys are already
-  // distinct, avoiding a CTE materialization, DISTINCT, and self-join.
-  directFrom(g, keyCol) {
-    const src = this.rolled(g) && !free(this.relOf(g)).size ? this.lw.shared(g, () => clone(this.relOf(g)).rel) : this.relOf(g);
-    const n = g.keys.length;
-    return P.projectAs(src, [
-      ...this.active.map(ki => ({ col: keyCol.get(ki), expr: P.ref(src.cols[g.keys.indexOf(ki)]) })),
-      ...g.aggs.map((a, i) => ({ col: a.col, expr: P.ref(src.cols[n + i]) })),
-    ]);
   }
 
   // The level's keys from groups gs (each by every active key): each group's keys, all of them
@@ -2418,7 +1638,7 @@ class Fusion {
 // Only for sums, counts, mins and maxes of the scan's own columns, under conditions on its own
 // columns or on the joined tables alone, over joins to the one side of its expanded table (each
 // row meets at most one row of each, so it is counted once).
-Fusion.prototype.belowJoins = function belowJoins(g, owns = g.aggs.map(() => [])) {
+Fusion.prototype.belowJoins = function belowJoins(g) {
   const OVER = { sum: 'sum', min: 'min', max: 'max', count: 'sum', countrows: 'sum' };
   const b = g.block;
   if (!g.plain || b.from?.k !== 'scan' || !g.keyExprs.length || !b.joins.length || b.applies.length) return null;
@@ -2426,22 +1646,15 @@ Fusion.prototype.belowJoins = function belowJoins(g, owns = g.aggs.map(() => [])
   const base = new Set(b.from.cols);
   const joined = new Set(b.joins.flatMap(j => j.rel.cols));
   const R = e => scalarReads(e);
-  if ([...g.keyExprs, ...b.joins.map(j => j.on)].some(e => R(e).query) || b.where.some(e => [...R(e).cols].some(c => !base.has(c) && !joined.has(c)))) return null;
+  if ([...g.keyExprs, ...b.joins.map(j => j.on), ...b.where].some(e => R(e).query)) return null;
   if (!g.aggs.every(a => OVER[a.fn] && !a.extra?.exact && !a.extra?.k && !a.extra?.delim && !a.extra?.order?.length && (!a.arg || [...R(a.arg).cols].every(c => base.has(c))))) return null;
   const readsJoined = e => [...R(e).cols].some(c => joined.has(c)), readsBase = e => [...R(e).cols].some(c => base.has(c));
   if (b.where.some(c => readsJoined(c) && readsBase(c))) return null;
-  // Per-aggregate conditions that read only joined one-side columns are constant per inner key group,
-  // so sum/min/max can filter the pre-aggregated group value in the outer aggregate.
-  if (owns.some((o, i) => o.length && (!['sum', 'min', 'max'].includes(g.aggs[i].fn) || o.some(c => readsBase(c) || [...R(c).cols].some(x => !joined.has(x)))))) return null;
-  let after = b.where.filter(readsJoined);
-  const before = b.where.filter(c => !readsJoined(c));
+  const after = b.where.filter(readsJoined), before = b.where.filter(c => !readsJoined(c));
   // A condition on a table joined to the scan's own column by one equality keeps only the rows
   // whose column it keeps: the inner grouping has it too, as a semi-join, so the engine skips the
   // rows no group would keep. Only a condition a blank fails (a row that meets no row of the
-  // table meets a blank, which the outer condition drops too). When the joined key is on the one
-  // side (at most one row per key), the semi-join is exact and the outer condition is dropped,
-  // allowing unreferenced filter-only joins (and their FKs from the inner GROUP BY) to be pruned.
-  const dropped = new Set();
+  // table meets a blank, which the outer condition drops too). The outer condition stays.
   for (const j of b.joins) {
     const on = j.on;
     if (on?.k !== 'pop' || on.op !== 'eq') continue;
@@ -2453,76 +1666,17 @@ Fusion.prototype.belowJoins = function belowJoins(g, owns = g.aggs.map(() => [])
     const { rel, map: m } = clone(j.rel);
     // A membership: the scan's column one of the table's kept (written IN).
     before.push({ ...P.exists(P.select(rel, P.and([...cs.map(c => subst(c, m)), P.eq(P.ref(m.get(to.col)), fk)]))), member: true });
-    if (this.lw.oneSideOf(to.col, fk.col)) for (const c of cs) dropped.add(c);
   }
-  if (dropped.size) after = after.filter(c => !dropped.has(c));
-  // Keep only joins still referenced by the grouping keys, remaining outer predicates, or other kept joins.
-  const ownConds = owns.flat();
-  const keptJoins = b.joins.slice();
-  for (let changed = true; changed;) {
-    changed = false;
-    for (let i = keptJoins.length - 1; i >= 0; i--) {
-      const otherUsed = new Set([...g.keyExprs, ...after, ...ownConds, ...keptJoins.filter((_, k) => k !== i).map(x => x.on)].flatMap(e => [...R(e).cols]));
-      if (keptJoins[i].rel.cols.every(c => !otherUsed.has(c))) { keptJoins.splice(i, 1); changed = true; }
-    }
-  }
-  if (!keptJoins.length) {
-    if (ownConds.length) return null;
-    return P.aggregate(before.length ? P.select(b.from, P.and(before)) : b.from, g.keyExprs.map((e, j) => ({ name: `g${j}`, expr: e })),
-      g.aggs.map(a => ({ col: a.col, fn: a.fn, arg: a.arg, extra: a.extra })));
-  }
-  const cols = [...new Set([...g.keyExprs, ...keptJoins.map(j => j.on)].flatMap(e => [...R(e).cols].filter(c => base.has(c))))];
+  const cols = [...new Set([...g.keyExprs, ...b.joins.map(j => j.on)].flatMap(e => [...R(e).cols].filter(c => base.has(c))))];
   if (!cols.length) return null;
-  // When tableRows cardinality hints are provided, skip fact pre-aggregation if the inner GROUP BY
-  // grain is near the fact table's row count (pre-grouping barely collapses rows and adds hash cost).
-  if (typeof this.lw.options.tableRows === 'function') {
-    const factRows = this.lw.options.tableRows(b.from.table);
-    if (typeof factRows === 'number' && factRows > 0) {
-      if (cols.some(c => c.lineage && (c.lineage.unique || b.from.table.key === c.lineage))) return null;
-      const fkTables = new Set();
-      for (const c of cols) {
-        const j = keptJoins.find(x => x.on?.k === 'pop' && x.on.op === 'eq' && x.on.a.some(a => a.k === 'ref' && a.col === c));
-        if (j?.rel.k === 'scan') fkTables.add(j.rel.table);
-      }
-      if (fkTables.size) {
-        let est = 1, known = 0;
-        for (const tb of fkTables) {
-          const n = this.lw.options.tableRows(tb);
-          if (typeof n === 'number' && n > 0) { est *= n; known++; }
-        }
-        if (known > 0 && est >= 0.25 * factRows) return null;
-      }
-    }
-  } else if (cols.length >= 3) {
-    // Without tableRows hints, pre-aggregating by >= 3 foreign keys (e.g. OrderDate x CustomerKey x ProductKey
-    // in SQLBI 16) approaches full fact-table grain and wastes hash-aggregation memory/time.
-    return null;
-  }
-  // Share identical inner aggregates across fused measures (e.g. filtered and unfiltered SUM(amt))
-  // so the inner pre-aggregation matches single-measure groups for CTE sharing.
-  const baseNames = new Map(b.from.cols.map((c, i) => [c, `b#${i}`]));
-  const innerSpecs = [], innerIdx = [], specByKey = new Map();
-  for (const a of g.aggs) {
-    const k = `${a.fn}|${a.arg ? text(a.arg, baseNames) : ''}|${JSON.stringify(a.extra ?? {})}`;
-    let idx = specByKey.get(k);
-    if (idx === undefined) {
-      idx = innerSpecs.length;
-      specByKey.set(k, idx);
-      innerSpecs.push({ name: a.col.name, t: a.col.t, fn: a.fn, arg: a.arg, extra: a.extra });
-    }
-    innerIdx.push(idx);
-  }
-  const inner = P.aggregate(before.length ? P.select(b.from, P.and(before)) : b.from, cols.map(c => ({ name: c.name, expr: P.ref(c), lineage: c.lineage })), innerSpecs);
+  const inner = P.aggregate(before.length ? P.select(b.from, P.and(before)) : b.from, cols.map(c => ({ name: c.name, expr: P.ref(c), lineage: c.lineage })),
+    g.aggs.map(a => ({ name: a.col.name, t: a.col.t, fn: a.fn, arg: a.arg, extra: a.extra })));
   const map = new Map(cols.map((c, i) => [c, inner.keys[i].col]));
   let r = inner;
-  for (const j of keptJoins) r = P.join(j.kind, r, j.rel, subst(j.on, map));
+  for (const j of b.joins) r = P.join(j.kind, r, j.rel, subst(j.on, map));
   if (after.length) r = P.select(r, P.and(after));
   return P.aggregate(r, g.keyExprs.map((e, j) => ({ name: `g${j}`, expr: subst(e, map) })),
-    g.aggs.map((a, i) => {
-      const ref = P.ref(inner.aggs[innerIdx[i]].col);
-      const arg = owns[i].length ? when([[subst(P.and(owns[i]), map), ref]], ir.lit(null, a.col.t), a.col.t) : ref;
-      return { col: a.col, fn: OVER[a.fn], arg, extra: { ...a.extra, t: a.col.t } };
-    }));
+    g.aggs.map((a, i) => ({ col: a.col, fn: OVER[a.fn], arg: P.ref(inner.aggs[i].col), extra: { ...a.extra, t: a.col.t } })));
 };
 
 // Whether a condition fails for a blank in what it reads: comparisons and lists of values, and
@@ -2692,7 +1846,7 @@ function rowById(x, id, seen = new Set()) {
 function ownRows(x) {
   if (!x) return false;
   if (x.k === 'scan') return true;
-  if (['filter', 'project', 'distinct', 'group', 'topn', 'shared', 'window', 'withblank'].includes(x.k)) return ownRows(x.src);
+  if (['filter', 'project', 'distinct', 'group', 'topn', 'topnskip', 'shared', 'window', 'withblank'].includes(x.k)) return ownRows(x.src);
   return false;
 }
 
@@ -2708,285 +1862,6 @@ const mayHoldNull = c => !c.unique && c.nullable !== false;
 // Whether values `left` are a row of relation `rel` (its values `right`), a blank matching a
 // blank as in DAX: where no blank can meet a blank (blanks false), = says the same as ≡, and the
 // test is a membership (`member`: a printer writes one column of it as IN).
-// A filter's predicate as the ghost member holds it (Lowerer.ghostTable): its columns blank, each
-// comparison a test of a set of rows it is not in. keyCol: the predicate is on the relationship's
-// key, which holds as SQL's NULL does. neg: the predicate under a NOT.
-// A filter that is a table of T's rows, as the ghost member holds it: every value of a column of
-// T (VALUES, ALL, DISTINCT of it, no filter on the scan) holds it, FILTER over such a table holds
-// it where its predicate does (ghostTruth), any other table not; null for a table of constants
-// (the ghost's blank is in it or not).
-function ghostTable(x, T, keyCol, reaches = null) {
-  while (x.k === 'shared') x = x.src;
-  if (x.k === 'rows') return null;
-  if (x.k === 'filter') {
-    const s = ghostTable(x.src, T, keyCol);
-    // The key's values too: FILTER(ALL('ship_mode'[sm_ship_mode_sk]), [Catalog Sales Quantity] > ..)
-    // holds the ghost where it passes (TPC-DS SF1 adv-r2-var-table-reused-ship-mode-filter).
-    if (s === true && reaches && valuesOf(x.src, T) && readsRowsOf(x.pred, reaches)) return 'dynamic';
-    return s === true && ghostTruth(x.pred, keyCol);
-  }
-  if (x.k === 'distinct' || x.k === 'project') return ghostTable(x.src, T, keyCol);
-  // Filters on other tables' columns (a group's) leave T's values whole (fuzz2-0124).
-  if (x.k === 'scan') return x.base === T && !x.ctx?.filters?.some(f => f.cols?.some(c => c.table === T)) && !x.ctx?.mods;
-  // A table computed otherwise (TOPN of a SUMMARIZECOLUMNS grouped by T[c], the ghost a group of
-  // it): as a table of constants, the ghost in it where a blank is (TPC-DS SF1
-  // adv-rp-store-bar-manager-top3-profit).
-  return null;
-}
-// Whether expression x is blank wherever the storage engine's aggregates in it, grouped by table
-// t's key, are: an aggregate of a table whose rows reach t (reaches), under a filter on t's
-// columns (the key's, a time shift of it; not one CALCULATE removed), and DAX's blank arithmetic
-// over such aggregates. An iterator over another table's values (MINX(VALUES(..), ..)), RANKX,
-// IF(ISBLANK(..), 0, ..), COALESCE: not (Power BI runs them over the key's values).
-const hasCase = x => {
-  if (!x || typeof x !== 'object') return false;
-  if (x.k === 'case') return true;
-  if (x.k === 'op' || x.k === 'fn') return x.a.some(hasCase);
-  if (x.k === 'agg') return hasCase(x.arg);
-  return false;
-};
-// VALUES(T[c]), DISTINCT, ALL of T's columns: distinct(project(scan of T)).
-function valuesOf(x, T) {
-  while (x.k === 'shared') x = x.src;
-  return x.k === 'distinct' && x.src?.k === 'project' && x.src.src?.k === 'scan' && x.src.src.table === T && x.cols.every(c => c.lineage?.table === T);
-}
-// Table x, FILTER(VALUES(T[c]), p), its VALUES with the ghost member (withblank, ghost).
-function withGhost(x, T) {
-  if (x.k === 'shared') return withGhost(x.src, T);
-  if (x.k === 'filter') { ghostRows.add(x.row); return { ...x, src: withGhost(x.src, T) }; }
-  if (valuesOf(x, T)) return { ...ir.withBlank(x, T, x.src.src.ctx), ghost: true };
-  return x;
-}
-// An expression the formula engine computes from its aggregates' values: an IF, a COALESCE
-// over them (not inside an aggregate: the storage engine's own row by row).
-// Its test an aggregate of a table on a many side (reaches); IF(HASONEVALUE('store'[..]), ..),
-// IF(DISTINCTCOUNT('store'[s_city]) > 1, ..) are not (fuzz2-0074, fuzz-0066).
-// MAX(a, b) and MIN(a, b) as compiled: CASE WHEN a > b THEN a WHEN b > a THEN b ELSE COALESCE(a, b).
-const pickOf = x => x.k === 'case' && x.w.length === 2 && x.e?.k === 'fn' && x.e.name === 'coalesce' && x.e.a.length === 2
-  && x.w[0][0].k === 'op' && x.w[0][0].a[0] === x.w[0][1] && x.w[0][0].a[1] === x.w[1][1] && x.w[0][1] === x.e.a[0] && x.w[1][1] === x.e.a[1];
-const hasSame = x => !!x && typeof x === 'object' && ((x.k === 'fn' && x.name === 'same')
-  || (x.k === 'agg' ? hasSame(x.arg) : x.k === 'op' || x.k === 'fn' ? x.a.some(hasSame) : x.k === 'case' ? x.w.some(([c, v]) => hasSame(c) || hasSame(v)) || hasSame(x.e) : false));
-function feOnly(x, reaches) {
-  if (!x || typeof x !== 'object') return false;
-  if (x.k === 'rankw') return true;
-  // A RANKX (its value written twice: same), an iterator's body's too (AVERAGEX(VALUES(..),
-  // RANKX(..)): fuzz2-0096).
-  if (hasSame(x)) return true;
-  // MAX(a, b), MIN(a, b): the larger of two values, not an IF (fuzz2-0099).
-  if (pickOf(x)) return x.w.some(([, v]) => feOnly(v, reaches));
-  if (x.k === 'case' && x.w.some(([c]) => readsRowsOf(c, reaches))) return true;
-  if (x.k === 'fn' && x.name === 'coalesce') return true;
-  // A number's kind's choice (ir.fixedIf): its value's, either way.
-  if (x.k === 'fn' && x.name === 'fixedif') return feOnly(x.a[2], reaches);
-  // An IF one of whose branches is MAX(a, b), MIN(a, b) (tpcdssf probe ri-ghost-if-dimension-test:
-  // IF(DISTINCTCOUNT('item'[..]) > .., 1, MAX([Store Revenue], ..)) blank in the ghost's group;
-  // IF(.., 1, [Store Revenue]) and MAX(a, b) alone not; TPC-DS SF1 fuzz2-0075).
-  if (x.k === 'case') return [...x.w.map(([, v]) => v), x.e].some(v => (v && pickOf(v)) || feOnly(v, reaches));
-  if (x.k === 'op' || x.k === 'fn') return x.a.some(y => feOnly(y, reaches));
-  // An iterator's body: MINX(VALUES(..), a + IF([..] > 1000, ..)) (TPC-DS SF1 fuzz2-0095).
-  if (x.k === 'agg' && x.arg && ['min', 'max', 'sum', 'avg'].includes(x.fn)) return feOnly(x.arg, reaches);
-  return false;
-}
-// Whether an aggregate in x (its filters' too) reads a table that reaches T (reaches).
-// The scan under an aggregate's table: through its filters, projections and the like, and
-// INTERSECT(a, b), EXCEPT(a, b), which have no row where a has none (TPC-DS SF1
-// adv-r2-basket-items-in-both-channels: their COUNTROWS by the date's ghost).
-function scanOf(sc) {
-  while (sc && sc.k !== 'scan') sc = sc.src ?? ((sc.k === 'intersect' || sc.k === 'except') ? sc.srcs[0] : null);
-  return sc;
-}
-function readsRowsOf(x, reaches, seen = new Set(), test = null) {
-  if (!x || typeof x !== 'object' || seen.has(x)) return false;
-  seen.add(x);
-  if (test) {
-    if (x.k === 'agg' && test(x)) return true;
-  } else if (x.k === 'agg') {
-    const sc = scanOf(x.src);
-    if (sc?.k === 'scan' && sc.base && reaches(sc.base, sc)) return true;
-  }
-  for (const [k, v] of Object.entries(x)) {
-    if (k === 'table' || k === 'base' || k === 'lineage') continue;
-    if (Array.isArray(v) ? v.some(y => readsRowsOf(y, reaches, seen, test)) : readsRowsOf(v, reaches, seen, test)) return true;
-  }
-  return false;
-}
-// Whether a filter on the columns keys is in x (a time shift's table of dates, from the group's
-// month: SAMEPERIODLASTYEAR by 'date_dim'[d_moy], fuzz2-0045).
-function filtersOn(x, keys, seen = new Set()) {
-  if (!x || typeof x !== 'object' || seen.has(x)) return false;
-  seen.add(x);
-  if (x.kind && Array.isArray(x.cols) && x.cols.some(c => keys.has(c))) return true;
-  for (const [k, v] of Object.entries(x)) {
-    if (k === 'table' || k === 'base' || k === 'lineage') continue;
-    if (Array.isArray(v) ? v.some(y => filtersOn(y, keys, seen)) : filtersOn(v, keys, seen)) return true;
-  }
-  return false;
-}
-// An aggregate of rows that reach t (reaches) under a filter on the group's columns keys (or one
-// from them: a time shift).
-function keyedAgg(x, reaches, keys) {
-  const sc = scanOf(x.src);
-  return sc?.k === 'scan' && !!sc.base && reaches(sc.base, sc) && !!sc.ctx?.filters?.some(f => f.cols?.some(c => keys.has(c)) || filtersOn(f.src ?? f.pred, keys));
-}
-// Expression x as the ghost's group computes it (Lowerer.level): left to right, an aggregate that
-// reads no rows reaching T (reach), before one that does, blank. st.seen: one that does was.
-// A dimension's HASONEVALUE, SELECTEDVALUE (HASONEVALUE('store'[s_state]) by ship mode) is not one
-// of those: its value there (fuzz2-0074); its COUNTROWS is (fuzz2-0126).
-// A plan scalar without the compiler's notes on the value it came from (a number's kind row by
-// row, a measure's: ir.kindOf, ir.readsMeasure), which hold the compiler's nodes, not the plan's.
-function planOnly(x) {
-  if (!x || typeof x !== 'object' || !('kinds' in x || 'varies' in x || 'measure' in x)) return x;
-  const { kinds, varies, measure, ...rest } = x;
-  return rest;
-}
-function ghostVariant(x, reach, st, dim) {
-  if (!x || typeof x !== 'object' || x.kind) return x;
-  if (x.k === 'agg') {
-    let sc = x.src;
-    while (sc && sc.k !== 'scan' && sc.src) sc = sc.src;
-    // An iterator over another table's rows (AVERAGEX(VALUES('item'[..]), ..)): its body, row by
-    // row (fuzz2-0126).
-    if (x.arg && sc?.base && !reach(sc.base) && readsRowsOf(x.arg, reach)) {
-      const arg = ghostVariant(x.arg, reach, st, dim);
-      return arg === x.arg ? x : { ...x, arg };
-    }
-    // COUNTROWS(FILTER(VALUES(<another table>[..]), p)): p row by row; an IF's branch filtered by
-    // the row (a measure: its context transition) is blank there, its branch of the group's own
-    // aggregates not (tpcdssf fuzz3-0055, ri-ghost-filter-count).
-    let f = x.src;
-    while (f?.k === 'shared') f = f.src;
-    if (x.fn === 'countrows' && f?.k === 'filter' && sc?.base && !reach(sc.base) && readsRowsOf(f.pred, reach)) {
-      const pred = ghostVariant(f.pred, reach, { ...st, row: f.row.id }, dim);
-      if (pred === f.pred) return x;
-      return { ...x, src: { ...f, pred } };
-    }
-    // COUNTROWS(FILTER(<rows that reach T>, p)): p's parts the same on every row (a VAR's
-    // MIN('Bands'[Lo]) of another table) are computed before it, blank there unless an aggregate
-    // of rows that reach T was (TPC-DS SF1 adv-r2-segmentation-customers-revenue-bands; tpcdssf
-    // ri-ghost-fact-values-filter: [Store Revenue] > 0 alone counts).
-    if (x.fn === 'countrows' && f?.k === 'filter' && !st.seen && readsRowsOf(x, reach)) {
-      const pred = hoistedBlank(f.pred, f.row.id, reach);
-      st.seen = true;
-      return pred === f.pred ? x : { ...x, src: { ...f, pred } };
-    }
-    if (readsRowsOf(x, reach)) { st.seen = true; return x; }
-    return st.seen || (sc?.base && dim(sc.base) && ['hasone', 'single'].includes(x.fn)) ? x : ir.lit(null, x.t);
-  }
-  const all = ys => {
-    const out = ys.map(y => ghostVariant(y, reach, st, dim));
-    return out.every((y, i) => y === ys[i]) ? ys : out;
-  };
-  if (x.k === 'op' || x.k === 'fn') { const a = all(x.a); return a === x.a ? x : { ...x, a }; }
-  if (pickOf(x)) {
-    const [a, b] = all([x.w[0][1], x.w[1][1]]);
-    if (a === x.w[0][1] && b === x.w[1][1]) return x;
-    return { ...x, w: [[{ ...x.w[0][0], a: [a, b] }, a], [{ ...x.w[1][0], a: [b, a] }, b]], e: { ...x.e, a: [a, b] } };
-  }
-  // An IF's test is its value (fuzz2-0057: IF([Archive Files] > 0, ..) by year takes its branch).
-  if (x.k === 'case') {
-    // Its branches are alternatives: each from the state before them.
-    const st0 = st.seen;
-    const vs = [...x.w.map(([, v]) => v), x.e ?? null].map(y => {
-      if (st.row != null && y && ir.rowRefs(y, st.row).size) return ir.lit(null, y.t);
-      const s1 = { seen: st0, row: st.row }; const v = ghostVariant(y, reach, s1, dim); st.seen ||= s1.seen; return v;
-    });
-    if (vs.every((y, i) => y === (i < x.w.length ? x.w[i][1] : x.e ?? null))) return x;
-    return { ...x, w: x.w.map(([c], i) => [c, vs[i]]), e: vs[x.w.length] ?? x.e };
-  }
-  return x;
-}
-// Predicate x of FILTER's row `row` with its aggregates that do not read that row nor rows that
-// reach T (reach) blank.
-function hoistedBlank(x, row, reach) {
-  if (!x || typeof x !== 'object') return x;
-  if (x.k === 'agg') return !ir.rowRefs(x, row).size && !readsRowsOf(x, reach) ? ir.lit(null, x.t) : x;
-  if (x.k === 'op' || x.k === 'fn') {
-    const a = x.a.map(y => hoistedBlank(y, row, reach));
-    return a.every((y, i) => y === x.a[i]) ? x : { ...x, a };
-  }
-  if (x.k === 'case') {
-    const w = x.w.map(([c, v]) => [hoistedBlank(c, row, reach), hoistedBlank(v, row, reach)]), e = hoistedBlank(x.e, row, reach);
-    return w.every(([c, v], i) => c === x.w[i][0] && v === x.w[i][1]) && e === x.e ? x : { ...x, w, e };
-  }
-  return x;
-}
-// The terms of a sum x that are blank without their rows (blankWithoutRows).
-function seTerms(x, t, reaches) {
-  if (blankWithoutRows(x, t, reaches)) return [x];
-  // COUNTROWS(FILTER(VALUES(<another table>[..]), p)), p of the rows that reach t: the ghost's
-  // group when it counts a row there (ghostVariant: as the group computes it; fuzz3-0055).
-  if (x?.k === 'agg' && x.fn === 'countrows') {
-    let f = x.src, sc = x.src;
-    while (f?.k === 'shared') f = f.src;
-    while (sc && sc.k !== 'scan' && sc.src) sc = sc.src;
-    if (f?.k === 'filter' && sc?.base && sc.base !== t && !reaches(sc.base) && readsRowsOf(f.pred, reaches)) return [x];
-  }
-  if (x?.k === 'op' && (x.op === 'add' || x.op === 'sub')) return x.a.flatMap(y => seTerms(y, t, reaches));
-  // An iterator (MAXX(VALUES(..), v * 2 + [Archive Source Rows])): over its body's terms
-  // (TPC-DS SF1 fuzz2-0105, by ship mode's ghost).
-  if (x?.k === 'agg' && x.arg && ['min', 'max', 'sum', 'avg'].includes(x.fn)) return seTerms(x.arg, t, reaches).map(arg => ({ ...x, arg }));
-  if (x && pickOf(x)) return [x.w[0][1], x.w[1][1]].flatMap(y => seTerms(y, t, reaches));
-  if (x?.k === 'fn' && ['divide', 'cydivide', 'currency'].includes(x.name)) return seTerms(x.a[0], t, reaches);
-  if (x?.k === 'fn' && x.name === 'fixedif') return seTerms(x.a[2], t, reaches);
-  if (x?.k === 'op' && (x.op === 'mul' || x.op === 'div')) return x.a.flatMap(y => seTerms(y, t, reaches));
-  // An IF whose test reads no rows that reach t (IF(SELECTEDVALUE('item'[..]) = .., ..) by date):
-  // its branches' (fuzz3-0069).
-  if (x?.k === 'case' && !x.w.some(([c]) => readsRowsOf(c, reaches))) return [...x.w.map(([, v]) => v), ...(x.e ? [x.e] : [])].flatMap(y => seTerms(y, t, reaches));
-  return [];
-}
-function blankWithoutRows(x, t, reaches, loose = false, keys = null) {
-  if (!x) return false;
-  const r = y => blankWithoutRows(y, t, reaches, loose, keys);
-  if (x.k === 'agg') {
-    const sc = scanOf(x.src);
-    // keys: the group's columns of t, a filter on them (ALL('date_dim'[d_year]) removed the year's
-    // group: tpcdssf fuzz2-0118).
-    if (sc?.k === 'scan' && !!sc.base && reaches(sc.base, sc) && !!sc.ctx?.filters?.some(f => f.cols?.some(c => c.table === t) && (!keys || f.cols.some(c => keys.has(c)) || filtersOn(f.src ?? f.pred, keys)))) return true;
-    // MINX(VALUES(..), e) and its kind: blank where e is, on every row.
-    return ['min', 'max', 'sum', 'avg'].includes(x.fn) && !!x.arg && r(x.arg);
-  }
-  if (x.k === 'lit') return x.v === null;
-  if (x.k === 'op') {
-    const [l, rr] = x.a;
-    // loose: a sum one of whose terms is (its group there by that term: fuzz2-0080).
-    if (x.op === 'add' || x.op === 'sub') return loose ? r(l) || r(rr) : r(l) && r(rr);
-    if (x.op === 'mul') return r(l) || r(rr);
-    if (x.op === 'div' || x.op === 'neg') return r(l);
-    return false;
-  }
-  if (x.k === 'fn') {
-    if (x.name === 'divide' || x.name === 'currency' || x.name === 'cydiv' || x.name === 'cydivide') return r(x.a[0]);
-    if (x.name === 'fixedif') return r(x.a[2]);
-    return !!x.strict && x.a.length > 0 && r(x.a[0]);
-  }
-  if (x.k === 'case') return x.w.every(([, v]) => r(v)) && r(x.e ?? { k: 'lit', v: null });
-  return false;
-}
-function ghostTruth(x, keyCol, neg = false) {
-  const blankLit = y => y?.k === 'lit' && y.v === null;
-  if (x.k === 'lit' && typeof x.v === 'boolean') return neg ? !x.v : x.v;
-  // ISBLANK of the column itself (of a constant: its own truth; of anything else: unknown, out).
-  if (x.k === 'fn' && x.name === 'isblank') {
-    const y = x.a[0];
-    if (y?.k === 'col') return !neg;
-    if (y?.k === 'lit') return (y.v === null) !== neg;
-    return false;
-  }
-  if (x.k !== 'op') return false;
-  // A comparison not of the column itself (of constants, of a measure): out.
-  if (!['and', 'or', 'not'].includes(x.op) && !x.a.some(y => y?.k === 'col')) return false;
-  if (x.op === 'not') return ghostTruth(x.a[0], keyCol, !neg);
-  if (x.op === 'and' || x.op === 'or') {
-    const [l, r] = x.a.map(y => ghostTruth(y, keyCol, neg));
-    return (x.op === 'and') !== neg ? l && r : l || r;
-  }
-  const blankTest = (x.op === 'eq' || x.op === 'eqs' || x.op === 'in') && x.a.slice(1).some(blankLit) || x.op === 'eq' && blankLit(x.a[0]);
-  if (blankTest) return !neg;
-  if (keyCol) return false;
-  if (x.op === 'eq' || x.op === 'eqs' || x.op === 'in') return neg;
-  if (x.op === 'ne') return !neg && !x.a.some(blankLit);
-  return false;
-}
 function member(left, right, rel, blanks) {
   const on = left.map((l, i) => (blanks ? P.same(right[i], l) : P.eq(right[i], l)));
   const x = P.exists(P.select(rel, P.and(on)));
@@ -3002,7 +1877,7 @@ function mayBeBlank(x, i) {
     // Rows kept where the column is one of a table's values that are never blank (a date moved,
     // kept where the date column has it: DATEADD's, SAMEPERIODLASTYEAR's) hold no blank there.
     case 'filter': return !keptOnlyIn(x.pred, x.row, i) && mayBeBlank(x.src, i);
-    case 'distinct': case 'shared': case 'topn': return mayBeBlank(x.src, i);
+    case 'distinct': case 'shared': case 'topn': case 'topnskip': return mayBeBlank(x.src, i);
     case 'project': {
       if (x.keep && i < x.src.cols.length) return mayBeBlank(x.src, i);
       const e = x.items[x.keep ? i - x.src.cols.length : i]?.expr;
@@ -3025,11 +1900,9 @@ function keptOnlyIn(p, row, i) {
 }
 // Whether a value can't be blank: one that never is, or a column that holds none, read on a row
 // of its own table (not through a join that can find no row).
-// The rows of an iterator over VALUES that ghostIter gives the ghost member: blank in it.
-const ghostRows = new WeakSet();
 function nonBlankValue(v) {
   if (v.nn) return true;
-  if (v.k !== 'col' || !v.row || ghostRows.has(v.row)) return false;
+  if (v.k !== 'col' || !v.row) return false;
   const c = typeof v.ref === 'object' ? v.ref : v.row.cols?.[v.ref]?.lineage;
   if (!c || mayHoldNull(c)) return false;
   if (v.row.kind === 'scan' && v.row.base === c.table) return true;
@@ -3171,7 +2044,7 @@ class Block {
   }
   outList() {
     if (this.out) return this.out;
-    return this.cols.map((c, i) => ({ expr: this.res instanceof ScanRes ? this.res.listed(this.res.table.columns[i]) : this.res.col(i), name: c.name, lineage: c.lineage ?? null, t: c.t }));
+    return this.cols.map((c, i) => ({ expr: this.res.col(i), name: c.name, lineage: c.lineage ?? null, t: c.t }));
   }
   setOut(cols, exprs) {
     this.cols = cols;
@@ -3221,28 +2094,6 @@ class Block {
   }
 }
 
-function uniqueColsOf(rel) {
-  if (!rel) return null;
-  switch (rel.k) {
-    case 'shared': case 'filter': case 'topn': return uniqueColsOf(rel.src);
-    case 'distinct': return rel.cols.map((_, i) => i);
-    case 'group': return rel.keys.map((_, i) => i);
-    case 'sc': return rel.levels.length === 1 ? rel.levels[0].active.map(c => rel.keyCols.indexOf(c)).filter(i => i >= 0) : null;
-    case 'project': {
-      const inner = uniqueColsOf(rel.src);
-      if (!inner) return null;
-      const out = [];
-      for (const idx of inner) {
-        const at = rel.items.findIndex(it => it.expr.k === 'col' && it.expr.row === rel.row && it.expr.ref === idx);
-        if (at < 0) return null;
-        out.push(at);
-      }
-      return out;
-    }
-  }
-  return null;
-}
-
 const colOf = (rel, m) => {
   const c = rel.cols.find(x => x.lineage === m);
   if (!c) throw new Error(`plan: '${m.table.name}'[${m.name}] is not a column of the relation`);
@@ -3267,16 +2118,6 @@ class Res {
     }
     throw semantic(`'${m.table.name}'[${m.name}] cannot be reached from this row`);
   }
-  // Whether meta(m) finds the column (joining nothing).
-  reaches(m) {
-    const has = y => (this instanceof ScanRes ? y.table === this.table : this.own(y) != null);
-    if (has(m)) return true;
-    for (const t of this.anchors()) {
-      const path = this.lw.model.expand(t, this.state, null, true).get(m.table.name);
-      if (path?.length && has(path[0].from)) return true;
-    }
-    return false;
-  }
   // Through the joins of `path` to column m of its last table; a foreign key stands for the key
   // it references when the model is assumed whole (assumeIntegrity: no orphan key).
   via(path, m) {
@@ -3285,12 +2126,6 @@ class Res {
       return path.length === 1 ? this.own(last.from) : this.via(path.slice(0, -1), last.from);
     return this.physical(this.join(path), m);
   }
-  // Column m as a table's rows list it. The rows as one of the table's own calculated columns sees
-  // them (RANKX(ALL(T), ..) in T[c]'s expression) are without c: its value is not computed (a
-  // blank), as it is not there to read; c read by name is still a column that depends on itself.
-  // (A calculated or query column of the blank row is blank, as Power BI has it: a group of its
-  // own, not its expression of blanks: tables-define-column-grouped.)
-  listed(m) { return m?.expr && (this.blankRow || this.lw.calcBusy.has(m)) ? ir.lit(null, m.type) : this.meta(m); }
   join(path) {
     const key = path.map(h => `${h.rel.name}${h.from === h.rel.from ? '>' : '<'}`).join('/');
     const seen = this.joinRel.get(key);
