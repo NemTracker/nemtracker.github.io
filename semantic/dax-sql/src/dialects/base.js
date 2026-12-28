@@ -16,7 +16,7 @@
 // agg(fn, arg, extra) the aggregates of ir.js: sum avg min max count countrows dcount dcountnb
 //   countblank product median pct_inc pct_exc pctx_inc pctx_exc stdev_s stdev_p var_s var_p concat
 //   hasone count0 dcount0 sum_currency
-import { DaxError } from '../errors.js?v=e5c3d9b';
+import { DaxError } from '../errors.js?v=66bf66a';
 
 export class Dialect {
   name = 'ansi';
@@ -24,7 +24,7 @@ export class Dialect {
   ident(name) { return `"${String(name).replace(/"/g, '""')}"`; }
   str(v) { return `'${String(v).replace(/'/g, "''")}'`; }
   num(v) {
-    if (!Number.isFinite(v)) throw new DaxError(`DAX: a number past a double's range (${v}) is not supported`, { code: 'UNSUPPORTED' });
+    if (!Number.isFinite(v)) throw new DaxError(`DAX: a number past a double's range (${v}) is not supported`, { code: 'ERROR' });
     return String(v);
   }
   bool(v) { return v ? 'TRUE' : 'FALSE'; }
@@ -33,20 +33,35 @@ export class Dialect {
     if (v === null) return 'NULL';
     if (t === 'datetime' || t === 'date') return this.datetime(v);
     if (typeof v === 'boolean') return this.bool(v);
+    // A double's negative zero kept (Power BI: -0.0 & "" is "-0"); a whole number's is 0.
+    if (Object.is(v, -0)) return t === 'double' ? `(-CAST(0 AS ${this.type('double')}))` : '0';
     if (typeof v === 'number') return this.num(v);
+    if (typeof v === 'bigint') return String(v);
     return this.str(v);
   }
 
   // The SQL type of a DAX type, for CAST.
   type(t) {
-    return { int: 'BIGINT', double: 'DOUBLE PRECISION', decimal: 'DECIMAL(19,4)', string: 'VARCHAR', bool: 'BOOLEAN', datetime: 'TIMESTAMP' }[t];
+    return { int: 'BIGINT', double: 'DOUBLE PRECISION', decimal: 'DECIMAL(19,4)', string: 'VARCHAR', bool: 'BOOLEAN', datetime: 'TIMESTAMP', date: 'DATE' }[t];
   }
   cast(sql, t) { return `CAST(${sql} AS ${this.type(t)})`; }
+  // n! of a whole number n, for an engine with no factorial function: its values, 0! to 20! (the
+  // plan types FACT a whole number of 64 bits, which 21! is past); another n, a blank.
+  factTable(n) {
+    let f = 1n;
+    const whens = Array.from({ length: 21 }, (_, k) => { if (k) f *= BigInt(k); return `WHEN ${k} THEN ${f}`; });
+    return `CAST(CASE ${n} ${whens.join(' ')} END AS ${this.type('int')})`;
+  }
   // A parameter marker ($1, $name) of type t, which the engine binds when it runs the SQL. Only
   // a dialect that says how its engine binds one writes it.
-  param(v) { throw new DaxError(`SQL: the parameter ${v}: ${this.name}'s SQL has no parameters here`, { code: 'UNSUPPORTED' }); }
+  param(v) { throw new DaxError(`SQL: the parameter ${v}: ${this.name}'s SQL has no parameters here`, { code: 'ERROR' }); }
   // A blank of type t where a column is one (a subtotal's key): NULL, which the engine types.
   nullOf() { return 'NULL'; }
+  // A standard function of the plan (strpos, make_date, idiv, add_microseconds, …) as this engine
+  // writes it, where that is not the common writing (plan-sql.js call): its SQL, or nothing.
+  // `a`: the arguments' SQL; `nodes`: their plan scalars; `t`: the result's type; `scalar(v)`:
+  // a plan scalar's SQL.
+  standard() {}
 
   // a / b as a number with a fraction.
   div(a, b) { return `(CAST(${a} AS DOUBLE PRECISION) / ${b})`; }
@@ -107,6 +122,12 @@ export class Dialect {
   // Whether a subquery in a CASE's branch is decorrelated as one elsewhere is; without, the
   // SQL writer makes the branches' values a row the CASE reads.
   subqueryInCase = true;
+  // Whether an aggregate's argument can hold a subquery; without (T-SQL), the SQL writer computes
+  // such an argument as a column of the rows below the grouping.
+  subqueryInAggregate = true;
+  // Text as an engine that compares it padded with spaces ('a ' = 'a': SQL Server) reads it
+  // exactly: a character after it (a comparison with a text constant that ends in a space).
+  padSpace = null;
   // SUMMARIZECOLUMNS by one calculation group's column: 'split' (a level for each item) or
   // 'smaller' (that or one level of CASEs, whichever SQL is smaller; index.js).
   splitOneGroup = 'smaller';

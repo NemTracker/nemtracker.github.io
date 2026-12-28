@@ -7,10 +7,10 @@
 // the column to (a group key, a context transition). A column with no outer value takes each
 // of its values in the filter context, and the result is the union over them. With no
 // relation, it is ALLSELECTED of the ORDERBY and PARTITIONBY columns.
-import * as ir from '../ir.js?v=e5c3d9b';
-import { semantic, unsupported } from '../errors.js?v=e5c3d9b';
-import { isDesc } from './aggregate.js?v=e5c3d9b';
-import { visualWindow, isReset } from './visual.js?v=e5c3d9b';
+import * as ir from '../ir.js?v=66bf66a';
+import { semantic, unsupported } from '../errors.js?v=66bf66a';
+import { isDesc } from './aggregate.js?v=66bf66a';
+import { visualWindow, isReset } from './visual.js?v=66bf66a';
 
 const lc = s => String(s).toLowerCase();
 const word = (a, set) => a?.k === 'name' && set.includes(a.name.toUpperCase());
@@ -25,7 +25,7 @@ function windowArgs(c, args, env, fn) {
     else if (a.k === 'call' && a.fn === 'PARTITIONBY') partAst = a;
     else if (a.k === 'call' && a.fn === 'MATCHBY') matchAst = a;
     else if (word(a, BLANKS)) blanks = a.name.toLowerCase();
-    else if (env.visual && word(a, ['ROWS', 'COLUMNS'])) {
+    else if (env.visual && (word(a, ['ROWS', 'COLUMNS']) || a.axes)) {
       if (axisName) throw unsupported(`${fn} over more than one axis`);
       axisName = a.name;
     } else if (isReset(a)) {
@@ -74,7 +74,9 @@ function windowArgs(c, args, env, fn) {
   const index = (a, what) => {
     if (a.k !== 'col') throw semantic(`${fn}: ${what} takes columns`);
     let i = a.table ? rel.cols.findIndex(x => x.lineage && lc(x.lineage.table.name) === lc(a.table) && lc(x.lineage.name) === lc(a.name)) : -1;
-    if (i < 0) i = rel.cols.findIndex(x => lc(x.name) === lc(a.name));
+    // A bare name stands in for a qualified one only when the qualifier is no model table (a
+    // virtual table's alias): D[id] is never F[id].
+    if (i < 0 && !(a.table && c.model.hasTable(a.table))) i = rel.cols.findIndex(x => lc(x.name) === lc(a.name));
     if (i < 0) throw semantic(`${fn}: the relation has no column ${a.table ? `'${a.table}'` : ''}[${a.name}]`);
     return i;
   };
@@ -140,6 +142,8 @@ const allCols = w => w.rel.cols.map((_, i) => i);
 const partCols = w => (w.visual ? allCols(w) : w.parts);
 
 function offset(c, args, env) {
+  // Blanks FIRST or LAST: Power BI's error (adv-tb-win-offset-blanks-first); RANK takes them.
+  if (args.slice(1).some(a => word(a, ['FIRST', 'LAST']))) throw semantic('Blanks parameter is not allowed in this context in OFFSET function.');
   const delta = c.scalar(args[0], env);
   const w = windowArgs(c, args.slice(1), env, 'OFFSET');
   return node('window', 'offset', w, currentRow(c, env, w.rel, w.matched ?? allCols(w)), { delta, needCur: true });
@@ -153,6 +157,8 @@ function index(c, args, env) {
 }
 
 function windowFn(c, args, env) {
+  // Blanks FIRST or LAST: Power BI's error, as OFFSET's (adv-tb-win-blanks-index-window).
+  if (args.slice(2).some(a => word(a, ['FIRST', 'LAST']))) throw semantic('Blanks parameter is not allowed in this context in WINDOW function.');
   // WINDOW(from[, ABS|REL], to[, ABS|REL], ...)
   let i = 0;
   const from = c.scalar(args[i++], env);

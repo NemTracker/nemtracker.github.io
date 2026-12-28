@@ -18,7 +18,7 @@ function ossieSql(m) {
   try { was = a ? JSON.parse(a.value) : null; } catch { return null; }
   const e = was?.expression;
   if (!e || was.dax !== text(m.expression)) return null;
-  return e.sql ?? e.dialects?.find(d => d.dialect !== 'DAX')?.expression ?? null;
+  return e.sql ?? (e.nonportable_dialects ?? e.dialects)?.find(d => d.dialect !== 'DAX')?.expression ?? null;
 }
 
 // What a model's user sees of an object (describe() lists it): its description, display folder,
@@ -38,6 +38,7 @@ function table(t) {
   if (t.description != null) out.description = text(t.description);
   if (autoDate(t)) out.autoDate = true;
   if (t.dataCategory) out.dataCategory = t.dataCategory;
+  if (t.partitions?.[0]?.name) out.partition = t.partitions[0].name;
   const s = t.partitions?.[0]?.source;
   if (s?.type === 'calculated') out.dax = text(s.expression);
   else if (s?.type === 'entity' || s?.entityName) out.source = { schema: s.schemaName ?? null, entity: s.entityName };
@@ -53,13 +54,23 @@ function table(t) {
     ...(c.dataCategory ? { dataCategory: c.dataCategory } : {}),
     // Power BI marks the fields column of a field parameter in its extended properties.
     fieldParameter: (c.extendedProperties ?? []).some(p => p.name === 'ParameterMetadata'),
+    ...(c.sortByColumn ? { sortBy: c.sortByColumn } : {}),
+    ...(c.extendedProperties?.length ? { extendedProperties: c.extendedProperties.map(p => ({ name: p.name, type: p.type ?? 'string', value: p.value })) } : {}),
     ...shown(c),
     ...(c.formatString ? { formatString: c.formatString } : {}),
   }));
   out.measures = (t.measures ?? []).map(m => {
     const sql = ossieSql(m);
-    return { name: m.name, dax: text(m.expression), formatString: m.formatString ?? null, ...(sql != null ? { sql } : {}), ...shown(m) };
+    const dyn = expr(m.formatStringDefinition), detail = expr(m.detailRowsDefinition);
+    return { name: m.name, dax: text(m.expression), formatString: m.formatString ?? null, ...(dyn != null ? { formatExpression: dyn } : {}),
+      ...(detail != null ? { detailRows: detail } : {}), ...(sql != null ? { sql } : {}), ...shown(m) };
   });
+  // User hierarchies (INFO.HIERARCHIES, INFO.LEVELS): their levels in order, each of a column.
+  if (t.hierarchies?.length) out.hierarchies = t.hierarchies.map(h => ({ name: h.name, ...(h.isHidden ? { hidden: true } : {}),
+    levels: (h.levels ?? []).map((l, i) => ({ name: l.name, ordinal: l.ordinal ?? i, column: l.column })) }));
+  if (t.calendars?.length) out.calendars = t.calendars.map(k => ({ name: k.name,
+    groups: (k.calendarColumnGroups ?? []).map(g => ({ unit: g.timeUnit ?? null, primary: g.primaryColumn ?? null,
+      associated: g.associatedColumns ?? [], columns: g.columns ?? [] })) }));
   const g = t.calculationGroup;
   if (g) out.calculationGroup = {
     precedence: g.precedence ?? 0,
@@ -83,6 +94,25 @@ const relationship = (r, i) => ({
   securityFilter: r.securityFilteringBehavior === 'bothDirections' ? 'both' : r.securityFilteringBehavior === 'none' ? 'none' : 'single',
 });
 
+// A culture's translations as a list: { kind, table, name, hierarchy, property, value }.
+function translations(tm) {
+  const out = [];
+  const add = (kind, o, at) => {
+    for (const [key, property] of [['translatedCaption', 'caption'], ['translatedDescription', 'description'], ['translatedDisplayFolder', 'displayFolder']])
+      if (o?.[key] != null) out.push({ kind, name: o.name, ...at, property, value: text(o[key]) });
+  };
+  for (const t of tm?.tables ?? []) {
+    add('table', t, {});
+    for (const c of t.columns ?? []) add('column', c, { table: t.name });
+    for (const x of t.measures ?? []) add('measure', x, { table: t.name });
+    for (const h of t.hierarchies ?? []) {
+      add('hierarchy', h, { table: t.name });
+      for (const l of h.levels ?? []) add('level', l, { table: t.name, hierarchy: h.name });
+    }
+  }
+  for (const p of tm?.perspectives ?? []) add('perspective', p, {});
+  return out;
+}
 export function tmslToModel(bim) {
   const m = bim.model ?? bim;
   if (!Array.isArray(m?.tables)) throw new Error('not a TMSL model: it has no tables');
@@ -90,11 +120,23 @@ export function tmslToModel(bim) {
   const name = (bim.model ? bim.name : null) ?? m.name ?? null;
   return {
     ...(name != null ? { name: String(name) } : {}),
+    ...(m.culture ? { culture: m.culture } : {}),
+    ...(bim.compatibilityLevel != null ? { compatibilityLevel: bim.compatibilityLevel } : {}),
+    ...(m.discourageImplicitMeasures != null ? { discourageImplicitMeasures: !!m.discourageImplicitMeasures } : {}),
     ...(m.description != null ? { description: text(m.description) } : {}),
     tables: m.tables.map(table),
+    // Perspectives (INFO.PERSPECTIVE*): each table's columns, measures and hierarchies by name.
+    ...(m.perspectives?.length ? { perspectives: m.perspectives.map(p => ({ name: p.name, tables: (p.tables ?? []).map(t => ({ name: t.name,
+      ...(t.includeAll ? { includeAll: true } : {}), columns: (t.columns ?? []).map(c => c.name), measures: (t.measures ?? []).map(x => x.name),
+      hierarchies: (t.hierarchies ?? []).map(h => h.name) })) })) } : {}),
+    // Cultures (INFO.CULTURES, INFO.OBJECTTRANSLATIONS): each translated caption, description
+    // and display folder, by the object it translates.
+    ...(m.cultures?.length ? { cultures: m.cultures.map(cu => ({ name: cu.name, translations: translations(cu.translations?.model) })) } : {}),
     relationships: (m.relationships ?? []).map(relationship),
     roles: (m.roles ?? []).map(r => ({
       name: r.name,
+      ...(r.modelPermission ? { modelPermission: r.modelPermission } : {}),
+      ...(r.description != null ? { description: text(r.description) } : {}),
       filters: (r.tablePermissions ?? []).map(p => ({ table: p.name, dax: text(p.filterExpression) })),
       // Object-level security: the tables and the columns the role hides.
       hidden: (r.tablePermissions ?? []).flatMap(p => [

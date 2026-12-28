@@ -12,7 +12,7 @@
 //   - a union reads columns of each branch, as many as it has; a definition's use reads its
 //     columns; a definition reads only those before it, and is numbered 1.. in order;
 //   - final (after the passes): no DAX operator or function is left in a scalar.
-import { kids, scalarsOf } from './passes/decorrelate.js?v=e5c3d9b';
+import { kids, scalarsOf } from './passes/decorrelate.js?v=66bf66a';
 
 const SCALARS_OF_EXPR = x => (x.k === 'op' || x.k === 'fn' || x.k === 'pop') ? x.a ?? []
   : x.k === 'case' ? [...(x.w ?? []).flat(), x.e] : [];
@@ -70,10 +70,12 @@ export function checkPlan(root, { stage = 'plan', final = false } = {}) {
         break;
       case 'select': case 'distinct': same(r, r.cols, r.src.cols, 'its input\'s'); break;
       case 'project': if (fresh) makes(r, r.items.map(i => i.col)); same(r, r.cols, r.items.map(i => i.col), 'its items\''); break;
-      case 'aggregate':
-        if (fresh) makes(r, [...r.keys.map(k => k.col), ...r.aggs.map(a => a.col)]);
-        same(r, r.cols, [...r.keys.map(k => k.col), ...r.aggs.map(a => a.col)], 'its keys\' then its aggregates\'');
+      case 'aggregate': {
+        const expected = [...r.keys.map(k => k.col), ...r.aggs.map(a => a.col), ...(r.setCol ? [r.setCol] : [])];
+        if (fresh) makes(r, expected);
+        same(r, r.cols, expected, 'its keys\' then its aggregates\'');
         break;
+      }
       case 'join': case 'apply': same(r, r.cols, [...r.left.cols, ...r.right.cols], 'the left\'s then the right\'s'); break;
       case 'window': if (fresh) makes(r, r.fns.map(f => f.col)); same(r, r.cols, [...r.src.cols, ...r.fns.map(f => f.col)], 'its input\'s then its functions\''); break;
       case 'union':
@@ -116,10 +118,20 @@ export function checked(name, pass, { final = false } = {}) {
   return plan => checkPlan(pass(plan), { stage: `after ${name}`, final });
 }
 
+// A watcher of every pipeline's plans, for the formal check (conformance/tools/formal.mjs): called
+// with ('as lowered', plan) and then (name, plan) after each pass, as it runs. None by default.
+let tracer = null;
+export function tracePasses(fn) { tracer = fn; }
+
 // Passes run in order ([[name, pass]]), each checked when DAXSQL_CHECK is set; DAX's operators
 // are gone from `standard` on. The plan as lowered is checked first.
 export function pipe(steps) {
   const std = steps.findIndex(([n]) => n === 'standard');
   const fs = steps.map(([n, f], i) => checked(n, f, { final: std >= 0 && i >= std }));
-  return plan => fs.reduce((p, f) => f(p), ON ? checkPlan(plan, { stage: 'as lowered' }) : plan);
+  return plan => {
+    const start = ON ? checkPlan(plan, { stage: 'as lowered' }) : plan;
+    if (!tracer) return fs.reduce((p, f) => f(p), start);
+    tracer('as lowered', start);
+    return fs.reduce((p, f, i) => { const q = f(p); tracer(steps[i][0], q); return q; }, start);
+  };
 }

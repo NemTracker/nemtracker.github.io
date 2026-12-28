@@ -6,23 +6,73 @@
 // - An inner join of a cross join X × Y with G, on conditions between X and G and between Y and
 //   G: (X ⋈ G) ⋈ Y, each side matched on its own keys (the groups of two tables' columns
 //   crossed, then matched to the measures' grouping: the cross product never made).
-import * as P from '../plan.js?v=e5c3d9b';
-import { mapKids } from './decorrelate.js?v=e5c3d9b';
+import * as P from '../plan.js?v=66bf66a';
+import { mapKids, mapScalars } from './decorrelate.js?v=66bf66a';
 
 export function outer(root) {
-  const O = r => {
-    r = mapKids(r, O);
-    // The left joins below a filter (through projections, filters and inner joins) whose added
-    // rows it drops.
-    if (r.k === 'select') {
+  const memo = new WeakMap();
+  const S = x => {
+    if (!x || typeof x !== 'object') return x;
+    if (x.k === 'exists') {
+      const rel = O(x.rel);
+      if (isEmptyRel(rel)) return P.FALSE;
+      return rel === x.rel ? x : { ...x, rel };
+    }
+    if (x.k === 'case') {
+      const nw = [], e = S(x.e);
+      for (const [c, v] of x.w) {
+        const sc = S(c), sv = S(v);
+        if (sc.k === 'pop' && sc.op === 'false' && !hasError(sv)) continue;
+        if (sc.k === 'pop' && sc.op === 'true' && !nw.length) return sv;
+        nw.push([sc, sv]);
+      }
+      return nw.length ? { ...x, w: nw, e } : e;
+    }
+    if (x.k === 'pop') {
+      const a = x.a.map(S);
+      if (x.op === 'not' && a[0].k === 'pop') {
+        if (a[0].op === 'false') return P.TRUE;
+        if (a[0].op === 'true') return P.FALSE;
+      }
+      if (x.op === 'and') {
+        if (a.some(y => y.k === 'pop' && y.op === 'false') && a.every(y => !hasError(y))) return P.FALSE;
+        const kept = a.filter(y => !(y.k === 'pop' && y.op === 'true'));
+        if (!kept.length) return P.TRUE;
+        return kept.length === 1 ? kept[0] : { ...x, a: kept };
+      }
+      if (x.op === 'or') {
+        if (a.some(y => y.k === 'pop' && y.op === 'true') && a.every(y => !hasError(y))) return P.TRUE;
+        const kept = a.filter(y => !(y.k === 'pop' && y.op === 'false'));
+        if (!kept.length) return P.FALSE;
+        return kept.length === 1 ? kept[0] : { ...x, a: kept };
+      }
+      return { ...x, a };
+    }
+    if (Array.isArray(x.a)) return { ...x, a: x.a.map(S) };
+    return x;
+  };
+  const O = orig => {
+    if (memo.has(orig)) return memo.get(orig);
+    let r = mapScalars(mapKids(orig, O), S), res = r;
+    // Reassociate (A × B) ⟕ C when C's ON only touches A or only touches B, so C joins the small
+    // matching side before the cross join (e.g. (months × sales) ⟕ month_ends -> (months ⟕ month_ends) × sales).
+    if (r.k === 'join' && r.kind === 'left' && r.left.k === 'join' && r.left.kind === 'cross' && r.on && !hasExists(r.on)) {
+      const A = new Set(r.left.left.cols), B = new Set(r.left.right.cols), rs = [...refs(r.on)];
+      if (!rs.some(col => A.has(col))) res = P.join('cross', r.left.left, O(P.join('left', r.left.right, r.right, r.on)));
+      else if (!rs.some(col => B.has(col))) res = P.join('cross', O(P.join('left', r.left.left, r.right, r.on)), r.left.right);
+    } else if (r.k === 'select') {
+      // The left joins below a filter (through projections, filters and inner joins) whose added
+      // rows it drops.
       const src = inner(r.src, r.pred);
       const sel = src === r.src ? r : { ...r, src, cols: src.cols };
-      // Over an inner join (or one just made so): its condition (no EXISTS in it).
-      if (sel.src.k === 'join' && sel.src.kind === 'inner' && !hasExists(sel.pred)) return uncross(P.join('inner', sel.src.left, sel.src.right, sel.src.on ? P.and([sel.src.on, sel.pred]) : sel.pred));
-      return sel;
-    }
-    if (r.k === 'join' && r.kind === 'inner') return uncross(r);
-    return r;
+      // Over an inner or cross join (or one just made so): its condition (no EXISTS in it).
+      res = sel.src.k === 'join' && (sel.src.kind === 'inner' || sel.src.kind === 'cross') && !hasExists(sel.pred)
+        ? uncross(P.join('inner', sel.src.left, sel.src.right, sel.src.on ? P.and([sel.src.on, sel.pred]) : sel.pred))
+        : sel;
+    } else if (r.k === 'join' && r.kind === 'inner') res = uncross(r);
+    memo.set(orig, res);
+    memo.set(res, res);
+    return res;
   };
   for (const d of root.defs ?? []) d.rel = O(d.rel);
   return { ...root, src: O(root.src) };
@@ -83,14 +133,35 @@ function uncross(j) {
       const on = rest.length ? P.and(rest) : P.TRUE;
       return uncross(side === 'left' ? P.join('inner', below, j.right, on) : P.join('inner', j.left, below, on));
     }
+    // Single-side predicates pushed onto a leaf/filtered/left-join side of an inner join (e.g.
+    // filtering a small dimension table before joining a large fact table).
+    if (c.k !== 'join' || c.kind === 'left') {
+      const S = new Set(c.cols), cs = conjuncts(j.on);
+      const mine = cs.filter(t => { const f = refs(t); return f.size > 0 && !hasExists(t) && !hasError(t) && [...f].every(col => S.has(col)); });
+      if (mine.length) {
+        const rest = cs.filter(t => !mine.includes(t));
+        let below;
+        if (c.k === 'select') below = P.select(c.src, P.and([...conjuncts(c.pred), ...mine]));
+        else if (c.k === 'join' && c.kind === 'left') {
+          const pred = P.and(mine), pushed = inner(c, pred);
+          below = pushed.k === 'join' && pushed.kind === 'inner'
+            ? uncross(P.join('inner', pushed.left, pushed.right, pushed.on ? P.and([pushed.on, pred]) : pred))
+            : P.select(pushed, pred);
+        } else below = P.select(c, P.and(mine));
+        const out = rest.length
+          ? (side === 'left' ? P.join('inner', below, j.right, P.and(rest)) : P.join('inner', j.left, below, P.and(rest)))
+          : (side === 'left' ? P.join('cross', below, j.right) : P.join('cross', j.left, below));
+        return out.kind === 'inner' ? uncross(out) : out;
+      }
+    }
     if (c.k !== 'join' || c.kind !== 'cross') continue;
     const S = new Set(c.cols), O = new Set(c.left.cols), Q = new Set(c.right.cols);
     const cs = conjuncts(j.on);
     const mine = cs.filter(t => { const f = refs(t); return f.size > 0 && [...f].every(col => S.has(col)) && [...f].some(col => O.has(col)) && [...f].some(col => Q.has(col)); });
     if (!mine.length) continue;
     const rest = cs.filter(t => !mine.includes(t));
-    const inner = uncross(P.join('inner', c.left, c.right, P.and(mine)));
-    const out = side === 'left' ? P.join('inner', inner, j.right, rest.length ? P.and(rest) : P.TRUE) : P.join('inner', j.left, inner, rest.length ? P.and(rest) : P.TRUE);
+    const joined = uncross(P.join('inner', c.left, c.right, P.and(mine)));
+    const out = side === 'left' ? P.join('inner', joined, j.right, rest.length ? P.and(rest) : P.TRUE) : P.join('inner', j.left, joined, rest.length ? P.and(rest) : P.TRUE);
     return uncross(out);
   }
   const flip = j.right.k === 'join' && j.right.kind === 'cross' && !(j.left.k === 'join' && j.left.kind === 'cross');
@@ -103,9 +174,9 @@ function uncross(j) {
   const xg = cs.filter(c => within(c, X, G) && touches(c, X) && touches(c, G));
   const yg = cs.filter(c => within(c, Y, G) && touches(c, Y) && touches(c, G));
   if (!xg.length || !yg.length || cs.some(c => touches(c, X) && touches(c, Y))) return j;
-  const inner = cs.filter(c => within(c, X, G));
-  const inside = uncross(P.join('inner', cross.left, g, P.and(inner)));
-  return uncross(P.join('inner', inside, cross.right, P.and(cs.filter(c => !inner.includes(c)))));
+  const innerConds = cs.filter(c => within(c, X, G));
+  const inside = uncross(P.join('inner', cross.left, g, P.and(innerConds)));
+  return uncross(P.join('inner', inside, cross.right, P.and(cs.filter(c => !innerConds.includes(c)))));
 }
 
 // Whether a condition is false or unknown when the columns `nulls` are all NULL (the rows a left
@@ -118,7 +189,7 @@ function rejectsNull(x, nulls) {
 }
 
 // Functions NULL when an argument is (SQL's strict ones).
-const STRICT = new Set(['round', 'abs', 'sign', 'floor', 'ceil', 'trunc', 'power', 'mod', 'idiv', 'log10', 'upper', 'lower',
+export const STRICT = new Set(['round', 'abs', 'sign', 'floor', 'ceil', 'trunc', 'power', 'mod', 'idiv', 'log10', 'upper', 'lower',
   'length', 'substring', 'substring_from', 'left', 'right', 'trim', 'replace', 'strpos', 'add_days', 'add_months', 'add_microseconds',
   'date_diff_day', 'date_diff_month', 'date_diff_microsecond', 'date_trunc_year', 'date_trunc_quarter', 'date_trunc_month',
   'extract_year', 'extract_quarter', 'extract_month', 'extract_day', 'extract_hour', 'extract_minute', 'extract_second', 'extract_dow']);
@@ -159,7 +230,9 @@ function ev(x, nulls) {
       if (a === undefined || b === undefined) return undefined;
       return b !== null && a === b ? null : a;
     }
-    case 'cast': case 'neg': { const v = ev(x.a[0], nulls); return v === null ? null : v === undefined ? undefined : x.op === 'neg' ? -v : v; }
+    // (A cast of a value is another value: CAST(0 AS VARCHAR) is '0', never 0; only NULL stays.)
+    case 'cast': { const v = ev(x.a[0], nulls); return v === null ? null : undefined; }
+    case 'neg': { const v = ev(x.a[0], nulls); return v === null ? null : v === undefined ? undefined : -v; }
     case 'call': { if (!STRICT.has(x.name)) return undefined; return A().some(v => v === null) ? null : undefined; }
     case 'in': { const v = ev(x.a[0], nulls); return v === null ? null : undefined; }
   }
@@ -167,9 +240,31 @@ function ev(x, nulls) {
     const v = A();
     if (v.some(t => t === null)) return null;
     if (v.some(t => t === undefined || typeof t !== 'number' && typeof t !== 'string')) return undefined;
+    if (typeof v[0] === 'string' && typeof v[1] === 'string' && x.op !== 'eq' && x.op !== 'ne') {
+      // Only empty-string order is collation-independent: '' is strictly less than every non-empty string.
+      if (v[0] !== '' && v[1] !== '') return undefined;
+    }
     return (ARITH[x.op] ?? CMP[x.op])(v[0], v[1]);
   }
   return undefined;
+}
+// Whether relation r provably emits zero rows (e.g. realBlankPasses `WHERE col IS NULL AND col = 'X'`).
+function isEmptyRel(r) {
+  if (!r) return false;
+  if (r.k === 'values') return r.rows.length === 0;
+  if (r.k === 'project' || r.k === 'distinct') return isEmptyRel(r.src);
+  if (r.k === 'join') return isEmptyRel(r.left) || (r.kind !== 'left' && isEmptyRel(r.right));
+  if (r.k === 'select') {
+    if (isEmptyRel(r.src)) return true;
+    if (hasError(r.pred)) return false;
+    const nulls = new Set();
+    for (const c of conjuncts(r.pred)) {
+      if (c.k === 'pop' && c.op === 'isnull' && c.a[0]?.k === 'ref') nulls.add(c.a[0].col);
+    }
+    const v = ev(r.pred, nulls);
+    return v === false || v === null;
+  }
+  return false;
 }
 const conjuncts = x => (x.k === 'pop' && x.op === 'and' ? x.a.flatMap(conjuncts) : [x]);
 function refs(x, out = new Set()) {
@@ -215,4 +310,10 @@ function hasExists(x) {
   if (x.k === 'exists') return true;
   if (x.k === 'case') return x.w.some(([c, v]) => hasExists(c) || hasExists(v)) || hasExists(x.e);
   return Array.isArray(x.a) && x.a.some(hasExists);
+}
+function hasError(x) {
+  if (!x || typeof x !== 'object') return false;
+  if ((x.k === 'pop' || x.k === 'fn') && (x.op === 'error' || x.name === 'error')) return true;
+  if (x.k === 'case') return x.w.some(([c, v]) => hasError(c) || hasError(v)) || hasError(x.e);
+  return Array.isArray(x.a) && x.a.some(hasError);
 }

@@ -10,15 +10,15 @@
 //
 //   readSubstrait(plan, model, { columns, castOutput }) -> the plan's output relation
 //     columns     the query's columns ({ type }), for castOutput given by type (lower.js)
-import * as P from './plan.js?v=e5c3d9b';
-import { URN, OPS, FNS, AGGS, WINDOWS, kindOf } from './substrait.js?v=e5c3d9b';
+import * as P from './plan.js?v=66bf66a';
+import { URN, OPS, FNS, AGGS, WINDOWS, kindOf } from './substrait.js?v=66bf66a';
 
 const FAMILY = Object.fromEntries(Object.entries(URN).map(([f, u]) => [u, f]));
 const key = (f, n) => `${f}:${n}`;
 const INV_OPS = new Map(Object.entries(OPS).map(([op, [f, n]]) => [key(f, n), op]));
 const INV_FNS = new Map(Object.entries(FNS).map(([name, [f, n]]) => [key(f, n), name]));
 // The plan's functions written as lambdas, and its operators.
-const CALL = /^(extract|date_trunc|date_diff)_\w+$|^(extract_dow|add_microseconds|make_date|trunc|idiv|split_part|substring_from|add_days|add_months|error|today|now|utctoday|utcnow)$/;
+const CALL = /^(extract|date_trunc|date_diff)_\w+$|^(extract_dow|add_microseconds|make_date|trunc|idiv|split_part|substring_from|add_days|add_months|error|today|now|utctoday|utcnow|variant_number|variant_text)$/;
 const ARITH = new Set(['add', 'sub', 'mul', 'div', 'neg']);
 const lit = (v, t) => ({ k: 'lit', v, t, nn: v !== null });
 
@@ -77,10 +77,15 @@ export function readSubstrait(plan, model, options = {}) {
         anchor(b, src.cols);
         return P.select(src, ex(b.condition, src.cols));
       }
+      case 'reference': {
+        const d = defs[b.subtreeOrdinal];
+        const map = b.common?.emit?.outputMapping ?? d.rel.cols.map((_, i) => i);
+        return { k: 'shared', def: d, picks: map.map(i => d.rel.cols[i]), cols: out() };
+      }
       case 'project': {
         if (aliasOf(b) === 'series') return series(b, out());
         const input = b.input;
-        if (input.reference) {
+        if (input.reference && !input.reference.common) {
           const d = defs[input.reference.subtreeOrdinal];
           return { k: 'shared', def: d, picks: b.expressions.map(e => d.rel.cols[fieldOf(e)]), cols: out() };
         }
@@ -97,7 +102,9 @@ export function readSubstrait(plan, model, options = {}) {
         const cs = out();
         const keys = (b.groupingExpressions ?? []).map((e, i) => ({ col: cs[i], expr: ex(e, src.cols) }));
         const aggs = (b.measures ?? []).map((m, j) => ({ col: cs[keys.length + j], ...measure(m.measure, src.cols) }));
-        return { k: 'aggregate', src, keys, aggs, cols: cs };
+        const sets = b.groupings?.length > 1 ? b.groupings.map(g => g.expressionReferences ?? []) : null;
+        const setCol = sets ? cs[keys.length + aggs.length] : null;
+        return { k: 'aggregate', src, keys, aggs, ...(sets ? { sets, setCol } : {}), cols: cs };
       }
       case 'join': {
         const left = rd(b.left), right = rd(b.right);
@@ -142,10 +149,12 @@ export function readSubstrait(plan, model, options = {}) {
   const window = (b, src, cs) => {
     const n = src.cols.length;
     const part = (b.expressions[0].windowFunction.partitions ?? []).map(p => ex(p, src.cols));
+    const readBound = b => (b?.unbounded ? null : b?.currentRow ? 0 : b?.preceding ? -Number(b.preceding.offset) : b?.following ? Number(b.following.offset) : null);
     const fns = b.expressions.map((e, i) => {
       const w = e.windowFunction;
       const name = Object.entries(WINDOWS).find(([, [f, nm]]) => { const g = fnOf.get(w.functionReference); return g.family === f && g.name === nm; })[0];
-      return { col: cs[n + i], fn: name, order: sorts(w.sorts ?? [], src.cols) };
+      const frame = w.boundsType === 'BOUNDS_TYPE_ROWS' ? { type: 'rows', start: readBound(w.lowerBound), end: readBound(w.upperBound) } : null;
+      return { col: cs[n + i], fn: name, order: sorts(w.sorts ?? [], src.cols), ...(w.arguments?.length ? { a: w.arguments.map(x => ex(x.value, src.cols)), t: cs[n + i].t } : {}), ...(frame ? { frame } : {}) };
     });
     return { k: 'window', src, part, fns, cols: cs };
   };
@@ -180,9 +189,10 @@ export function readSubstrait(plan, model, options = {}) {
     const arg = a0 && fn !== 'count_star' ? ex(a0, cs) : null;
     if (fn === 'count_star' || fn === 'count_values' || fn === 'count_distinct') return { fn, arg, extra: {} };
     const extra = { t: arg?.t, ...(exact ? { exact: true } : {}) };
+    // (a sum with sorts stays the standard sum, its order in extra)
+    if ((fn === 'sum' && m.sorts?.length) || fn === 'string_agg') extra.order = (m.sorts ?? []).map(s => ({ expr: ex(s.expr, cs), desc: /DESC/.test(s.direction) }));
     if (fn === 'string_agg') {
       extra.delim = ex(args[1], cs);
-      extra.order = (m.sorts ?? []).map(s => ({ expr: ex(s.expr, cs), desc: /DESC/.test(s.direction) }));
       extra.text = arg.t;
     }
     return { fn, arg, extra };
@@ -204,6 +214,7 @@ export function readSubstrait(plan, model, options = {}) {
       const op = INV_OPS.get(key(f.family, f.name));
       if (op) return { k: 'pop', op, a, t, nn };
       const name = INV_FNS.get(key(f.family, f.name));
+      if (f.family === 'dax' && f.name.startsWith('dax_')) return { k: 'pop', op: 'call', name: f.name, a, t, nn };
       if (name) return { k: 'pop', op: 'call', name, a, t, nn };
       throw new Error(`substrait-read: function ${f.family}:${f.name}`);
     }
@@ -287,7 +298,7 @@ export function readSubstrait(plan, model, options = {}) {
 // A Substrait literal as the plan's.
 function literalOf(l) {
   if ('null' in l) return lit(null, kindOf(l.null).t);
-  if ('i64' in l) return lit(Number(l.i64), 'int');
+  if ('i64' in l) return lit(Number.isSafeInteger(Number(l.i64)) ? Number(l.i64) : BigInt(l.i64), 'int');
   if ('fp64' in l) return lit(Number(l.fp64), 'double');
   if ('boolean' in l) return lit(l.boolean, 'bool');
   if ('string' in l) return lit(l.string, 'string');

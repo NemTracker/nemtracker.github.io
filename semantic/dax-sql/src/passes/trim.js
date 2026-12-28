@@ -1,9 +1,14 @@
-// Text as Power BI loads it: without its trailing spaces ("Desk Fan " is "Desk Fan": its value, its
-// length, the filters and the relationships on it). Only the columns the caller says hold them (the
-// trailingSpaces option, index.js; trailingSpacesCheck writes the statement that finds them): each
-// scan of their table becomes a projection of it with those columns trimmed. Run after the passes
+// Text as Power BI's Direct Lake model reads it: at most LOAD_TEXT characters long, its trailing
+// spaces kept ("Desk Fan " stays "Desk Fan ": Direct Lake does not trim them as an Import load
+// does; Power BI's answers, oracle run 46541856691). Only the columns the caller says hold a longer
+// value (the trailingSpaces option, index.js; trailingSpacesCheck writes the statement that finds
+// them): each scan of their table becomes a projection of it with those columns cut. Run after the passes
 // (they see the scan) and before the plan is written as Substrait (every dialect's SQL reads it).
-import * as P from '../plan.js?v=e5c3d9b';
+// A text value Power BI stores is at most this long: Direct Lake keeps the first 32,764
+// characters of a longer one (Import, 32,766). The same columns are read cut to it.
+import * as P from '../plan.js?v=66bf66a';
+
+export const LOAD_TEXT = 32764;
 
 // The option as a test of a model column, memoized for one compilation.
 export function paddedOf(options) {
@@ -12,6 +17,23 @@ export function paddedOf(options) {
   const memo = new Map();
   return c => {
     if (!c || c.type !== 'string' || c.expr) return false;
+    const k = `${c.table.name}|${c.name}`;
+    if (!memo.has(k)) memo.set(k, f({ key: k, table: c.table.name, column: c.name }) === true);
+    return memo.get(k);
+  };
+}
+
+// Power BI's first day: a date column holding an earlier one is a column Direct Lake does not
+// load, and a query that reads it raises (OLD_DATE). Found by the same check as a long text
+// (trailingSpacesCheck: a date column's entry is true when it holds one), given by the same option.
+export const FIRST_DAY = '1899-12-30';
+export const OLD_DATE = "A DateTime value is outside of the transportation protocol's supported range. Dates must be between '1899-12-30T00:00:00' and '9999-12-31T23:59:59'.";
+export function oldDatesOf(options) {
+  const f = options?.trailingSpaces;
+  if (typeof f !== 'function') return null;
+  const memo = new Map();
+  return c => {
+    if (!c || (c.type !== 'date' && c.type !== 'datetime') || c.expr) return false;
     const k = `${c.table.name}|${c.name}`;
     if (!memo.has(k)) memo.set(k, f({ key: k, table: c.table.name, column: c.name }) === true);
     return memo.get(k);
@@ -30,7 +52,7 @@ export function trimScans(plan, padded) {
       seen.add(src);
       const items = x.cols.map((c, i) => ({
         col: c,
-        expr: padded(c.lineage) ? { k: 'pop', op: 'call', name: 'rtrim', a: [P.ref(src.cols[i])], t: 'string', nn: !!c.nn } : P.ref(src.cols[i]),
+        expr: padded(c.lineage) ? { k: 'pop', op: 'call', name: 'left', a: [P.ref(src.cols[i]), { k: 'lit', v: LOAD_TEXT, t: 'int', nn: true }], t: 'string', nn: !!c.nn } : P.ref(src.cols[i]),
       }));
       // In place: every reader of the scan reads the trimmed columns (the same column objects).
       delete x.table;

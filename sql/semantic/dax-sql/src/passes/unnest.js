@@ -14,9 +14,9 @@
 // An apply inside R (a measure of a row of a row) is pushed into its left and unnested there,
 // its D carrying the columns of every level above: an apply is unnested once, from the top, and
 // no apply is left.
-import * as P from '../plan.js?v=e5c3d9b';
-import { mapKids, mapScalars, subst, refsOf, conjuncts, free } from './decorrelate.js?v=e5c3d9b';
-import { clone } from './clone.js?v=e5c3d9b';
+import * as P from '../plan.js?v=66bf66a';
+import { mapKids, mapScalars, scalarsOf, subst, refsOf, conjuncts, free } from './decorrelate.js?v=66bf66a';
+import { clone } from './clone.js?v=66bf66a';
 
 export function unnest(root) {
   const u = new Unnest();
@@ -28,6 +28,99 @@ export function unnest(root) {
   defs.forEach((d, i) => { d.n = i + 1; });
   return out;
 }
+
+// The correlated plan with some of its applies unnested: those a subquery of which (an apply's
+// right) holds a window over rows that read fewer of the columns from outside it than the
+// subquery does, the outermost apply around it that reads nothing from outside. An engine that
+// unnests (DuckDB) joins a subquery's rows to the distinct values of every column it reads from
+// outside, and its window's too: a running sum over a state's customers, read at each customer's
+// own value, is partitioned by the state and that value, each customer's rows again for each
+// (adv-r2-pareto-customers-80-by-state at TPC-DS SF1: past 120 s, 0.5 s unnested).
+export function unnestWindows(root) {
+  const windows = r => { const out = []; const walk = y => { if (y.k === 'window') out.push(y); if (y.k !== 'shared') kids(y).forEach(walk); }; walk(r); return out; };
+  const existsIn = r => {
+    const out = [];
+    const ex = x => { if (!x || typeof x !== 'object') return; if (x.k === 'exists') { out.push(x.rel); return; } if (x.k === 'case') { x.w.forEach(([c, v]) => { ex(c); ex(v); }); ex(x.e); return; } if (Array.isArray(x.a)) x.a.forEach(ex); };
+    const walk = y => { if (y.k === 'shared') return; scalarsOf(y).forEach(ex); kids(y).forEach(walk); };
+    walk(r);
+    return out;
+  };
+  // Detect a 2-level nested correlated apply where an outer aggregate applies an inner 0-key
+  // equi-correlated aggregate reading both the outer apply's left and the inner apply's left
+  // (e.g. SUMMARIZECOLUMNS(Continent, COUNTROWS(FILTER(VALUES(CustomerKey), [Orders] = 1)))).
+  // DuckDB fails to flatten 2-level correlated LATERAL + scalar subqueries cleanly (SQLBI 23: 9.8x).
+  const nestedCorrelatedAgg = (rel, outerFree) => {
+    let top = rel;
+    while (top.k === 'project') top = top.src;
+    if (top.k !== 'aggregate' || top.keys.length) return false;
+    let found = false;
+    const walk = n => {
+      if (found || !n || n.k === 'shared') return;
+      if (n.k === 'apply') {
+        let ir = n.right;
+        while (ir.k === 'project') ir = ir.src;
+        if (ir.k === 'aggregate' && !ir.keys.length && ir.src.k === 'select') {
+          const ifr = free(ir);
+          const readsOuter = [...ifr].some(c => outerFree.has(c));
+          const readsInner = n.left.cols.some(c => ifr.has(c));
+          const cs = conjuncts(ir.src.pred);
+          const hasEqui = cs.length > 0 && cs.every(c => c.k === 'pop' && (c.op === 'eq' || c.op === 'key'));
+          if (readsOuter && readsInner && hasEqui && !existsIn(ir).length) { found = true; return; }
+        }
+      }
+      kids(n).forEach(walk);
+    };
+    walk(top.src);
+    return found;
+  };
+  // Also unnest a 0-key aggregate over an inequality filter that attaches an outer-only apply
+  // (e.g. OpenOrders: MAX(Date) per month attached inside a 10M-row sales scan -> SQLBI 06).
+  const ineqWithOuterApply = (rel, outerFree) => {
+    let top = rel;
+    while (top.k === 'project') top = top.src;
+    if (top.k !== 'aggregate' || top.keys.length || top.src.k !== 'select') return false;
+    if (top.src.src.k !== 'apply' || top.src.src.left.k !== 'scan') return false;
+    const innerR = top.src.src.right;
+    const ifr = free(innerR);
+    if (!ifr.size || ![...ifr].every(c => outerFree.has(c))) return false;
+    const hasIneq = x => {
+      if (!x || typeof x !== 'object') return false;
+      if (x.k === 'pop' && (x.op === 'lt' || x.op === 'le' || x.op === 'gt' || x.op === 'ge')) return true;
+      if (x.k === 'case') return x.w.some(([c, v]) => hasIneq(c) || hasIneq(v)) || hasIneq(x.e);
+      return Array.isArray(x.a) && x.a.some(hasIneq);
+    };
+    return hasIneq(top.src.pred);
+  };
+  const narrow = r => {
+    let found = false;
+    const walk = y => {
+      if (found || y.k === 'shared') return;
+      if (y.k === 'apply') {
+        const fr = free(y.right);
+        if (fr.size && (windows(y.right).some(w => { const fw = free(w); return fw.size && [...fr].some(c => !fw.has(c)); })
+          || existsIn(y.right).some(e => { const fe = free(e); return [...fe].some(c => fr.has(c)) && [...fe].some(c => !fr.has(c)); })
+          || nestedCorrelatedAgg(y.right, fr)
+          || ineqWithOuterApply(y.right, fr))) { found = true; return; }
+      }
+      kids(y).forEach(walk);
+    };
+    walk(r);
+    return found;
+  };
+  const u = new Unnest();
+  u.defs = [];
+  let changed = false;
+  const walk = r => {
+    if (r.k === 'apply' && !free(r).size && narrow(r)) { changed = true; return u.U(marks(r)); }
+    return r.k === 'shared' ? r : mapKids(r, walk);
+  };
+  const src = walk(root.src);
+  if (!changed) return root;
+  const defs = [...(root.defs ?? []), ...u.defs];
+  defs.forEach((d, i) => { d.n = i + 1; });
+  return { ...root, src, defs };
+}
+const kids = r => { const out = []; mapKids(r, k => { out.push(k); return k; }); return out; };
 
 // An AND of none: TRUE.
 const AND = xs => (xs.length ? P.and(xs) : P.TRUE);
@@ -370,9 +463,9 @@ class Unnest {
       }
       case 'window': {
         let s = this.push(r.src, ctx);
-        s = this.need(s, this.reads([...r.part, ...r.fns.flatMap(f => f.order.map(o => o.expr))], ctx, s), ctx);
+        s = this.need(s, this.reads([...r.part, ...r.fns.flatMap(f => [...(f.a ?? []), ...f.order.map(o => o.expr)])], ctx, s), ctx);
         const F = ctx.F.filter(f => s.dc.has(f));
-        const fns = r.fns.map(f => ({ ...f, order: f.order.map(o => ({ ...o, expr: this.S(o.expr, s.dc) })) }));
+        const fns = r.fns.map(f => ({ ...f, ...(f.a ? { a: f.a.map(x => this.S(x, s.dc)) } : {}), order: f.order.map(o => ({ ...o, expr: this.S(o.expr, s.dc) })) }));
         const part = [...r.part.map(p => this.S(p, s.dc)), ...F.map(f => P.ref(s.dc.get(f)))];
         return { ...s, rel: { ...r, src: s.rel, part, fns, cols: [...s.rel.cols, ...fns.map(f => f.col)] } };
       }
@@ -387,6 +480,18 @@ class Unnest {
         const out = P.projectAs(u, [...r.cols.map((c, i) => ({ col: c, expr: P.ref(u.cols[i]) })), ...F.map((f, i) => ({ col: P.newCol(f.name, f.t, { lineage: f.lineage }), expr: P.ref(u.cols[r.cols.length + i]) }))]);
         return { rel: out, dc: new Map(F.map((f, i) => [f, out.cols[r.cols.length + i]])), op: new Map(F.map(f => [f, 'key'])) };
       }
+    }
+    // GENERATESERIES whose bounds read the row (GENERATE(…, GENERATESERIES(1, [x]))): its range for
+    // each distinct value of F, in D's rows; the series stays a lateral read of them (one range
+    // for each, not for each row of L).
+    if (r.k === 'series' && !r.src) {
+      const F = ctx.F.filter(f => fr.has(f));
+      const d = this.D(ctx, F);
+      const gen = P.series(this.S(r.start, d.at), this.S(r.end, d.at), this.S(r.step, d.at), r.t, r.cols[0].name);
+      const rel = P.apply(d.rel, gen);
+      const out = P.projectAs(rel, [...r.cols.map((c, i) => ({ col: c, expr: P.ref(gen.cols[i]) })), ...F.map(f => ({ col: P.newCol(f.name, f.t, { lineage: f.lineage }), expr: P.ref(d.at.get(f)) }))]);
+      const n = r.cols.length;
+      return { rel: out, dc: new Map(F.map((f, i) => [f, out.cols[n + i]])), op: new Map(F.map(f => [f, 'key'])) };
     }
     throw new Error(`unnest: ${r.k} reading a row from outside it`);
   }
@@ -480,7 +585,7 @@ function scalarsOf1(r) {
     case 'project': return r.items.map(i => i.expr);
     case 'aggregate': return [...r.keys.map(k => k.expr), ...r.aggs.flatMap(aggScalars)].filter(Boolean);
     case 'join': return r.on ? [r.on] : [];
-    case 'window': return [...r.part, ...r.fns.flatMap(f => f.order.map(o => o.expr))];
+    case 'window': return [...r.part, ...r.fns.flatMap(f => [...(f.a ?? []), ...f.order.map(o => o.expr)])];
     case 'values': return r.rows.flat();
     case 'series': return [r.start, r.end, r.step];
   }
