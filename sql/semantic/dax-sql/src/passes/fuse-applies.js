@@ -9,9 +9,9 @@
 // under CASE WHEN q, COUNT(*) a count of CASE WHEN q THEN 1) — for the aggregates that pass over a
 // NULL, so the rows q drops count for none. Each aggregate keeps its column: what reads it reads
 // the same column.
-import * as P from '../plan.js?v=ef9d612';
-import { mapKids, conjuncts, free, subst } from './decorrelate.js?v=ef9d612';
-import { canon, text } from './fuse.js?v=ef9d612';
+import * as P from '../plan.js?v=a717e28';
+import { mapKids, conjuncts, free, subst } from './decorrelate.js?v=a717e28';
+import { canon, text } from './fuse.js?v=a717e28';
 
 // A scalar reading R's columns for R''s (an EXISTS' relation too).
 const remap = (x, map) => x && subst(x, map);

@@ -1,9 +1,9 @@
 // Functions of values: logic, math, text, dates, conversion. Each becomes an `fn` node the
 // dialect writes (dialects/base.js lists the names), or a CASE.
-import * as ir from '../ir.js?v=ef9d612';
-import { semantic, unsupported } from '../errors.js?v=ef9d612';
-import { dateLit } from '../ir.js?v=ef9d612';
-import { numberFormat, dateFormat, formatKind, isNamedDate } from '../format.js?v=ef9d612';
+import * as ir from '../ir.js?v=a717e28';
+import { semantic, unsupported } from '../errors.js?v=a717e28';
+import { dateLit } from '../ir.js?v=a717e28';
+import { numberFormat, dateFormat, formatKind, isNamedDate } from '../format.js?v=a717e28';
 
 const s = (c, a, env) => c.scalar(a, env);
 const opt = (c, a, env, dflt) => (a && a.k !== 'empty' ? c.scalar(a, env) : dflt);

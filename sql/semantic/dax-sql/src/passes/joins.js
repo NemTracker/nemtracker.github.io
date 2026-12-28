@@ -1,7 +1,7 @@
 // Joins: a σ over a cross join (or an inner join) is the inner join on its condition, as
 // decorrelation leaves one (D crossed with the rows, then matched on its values).
-import * as P from '../plan.js?v=ef9d612';
-import { mapKids } from './decorrelate.js?v=ef9d612';
+import * as P from '../plan.js?v=a717e28';
+import { mapKids } from './decorrelate.js?v=a717e28';
 
 export function joins(root) {
   const J = r => {
