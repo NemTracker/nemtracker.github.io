@@ -36,7 +36,7 @@
 // semantic/query.js, which turns a query into DAX and the DAX into SQL over the data's views.
 // =============================================================================
 
-export { createModel as connect } from '../semantic/query.js?v=551d226';
+export { createModel as connect } from '../semantic/query.js?v=e5c3d9b';
 
 export function createQueries(page) {
   const { UNKNOWN, ROOFTOP, shiftDate } = page;
@@ -259,6 +259,8 @@ export function createQueries(page) {
     },
     // The plain average over the range: the price KPI, and the capture chart's dashed line.
     averagePrice: () => ({ select: { avg: 'Average price' }, where: queries.wherePrice() }),
+    // The same, each interval counted for its demand: under the price KPI.
+    weightedPrice: () => ({ select: { avg: 'Demand-weighted price' }, where: queries.wherePrice() }),
 
     // --- Dashboard: KPIs (and the Renewables chart, which draws the KPI's rows) ---
     generatorCount: () => ({ select: { cnt: 'Units' }, where: queries.whereGen() }),

@@ -24,7 +24,7 @@
 // folder of the site, sql/, and reads the site's files, one folder up.
 // =============================================================================
 
-import { createModel } from '../semantic/query.js?v=551d226';
+import { createModel } from '../semantic/query.js?v=e5c3d9b';
 
 export const connect = data => createModel({ ...data, init: () => data.init({ base: '../' }) });
 
@@ -230,6 +230,7 @@ export function createQueries(page) {
         where: queries.wherePrice(), orderBy: byTime(intraday) });
     },
     averagePrice: () => q({ select: { avg: m('Average price') }, where: queries.wherePrice() }),
+    weightedPrice: () => q({ select: { avg: m('Demand-weighted price') }, where: queries.wherePrice() }),
 
     // --- Dashboard: KPIs ---
     generatorCount: () => q({ select: { cnt: m('Units') }, where: queries.whereGen() }),
