@@ -24,7 +24,7 @@
 // folder of the site, sql/, and reads the site's files, one folder up.
 // =============================================================================
 
-import { createModel } from '../semantic/query.js?v=14938ef';
+import { createModel } from '../semantic/query.js?v=551d226';
 
 export const connect = data => createModel({ ...data, init: () => data.init({ base: '../' }) });
 
@@ -166,7 +166,8 @@ export function createQueries(page) {
     regionNames: q({ select: { region: 'dim_region.Region', state: 'dim_region.State' },
       where: ['dim_region.State IS NOT NULL', 'dim_region.Region IS NOT NULL'] }),
     fuels: q({ select: { fuel: FUEL }, where: [`${FUEL} IS NOT NULL`, 'dim_duid.DUID IS NOT NULL'], orderBy: ['fuel'] }),
-    allDuids: q({ select: { DUID: 'dim_duid.DUID', Region: 'dim_duid.Region', fuel: FUEL }, where: ['dim_duid.DUID IS NOT NULL'], orderBy: ['DUID'] }),
+    allDuids: q({ select: { DUID: 'dim_duid.DUID', Region: 'dim_duid.Region', fuel: FUEL, station: 'dim_duid.StationName' }, where: ['dim_duid.DUID IS NOT NULL'], orderBy: ['DUID'] }),
+    unitsWithData: q({ select: { DUID: 'dim_duid.DUID', mwh: m('Average MWh a day') }, orderBy: ['DUID'] }),
     newestDate: q({ select: { d: 'MAX(fct_summary.date)' } }),
     oldestDate: q({ select: { d: 'MIN(dim_calendar.date)' } }),
 

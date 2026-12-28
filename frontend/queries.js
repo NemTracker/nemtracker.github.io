@@ -36,7 +36,7 @@
 // semantic/query.js, which turns a query into DAX and the DAX into SQL over the data's views.
 // =============================================================================
 
-export { createModel as connect } from '../semantic/query.js?v=14938ef';
+export { createModel as connect } from '../semantic/query.js?v=551d226';
 
 export function createQueries(page) {
   const { UNKNOWN, ROOFTOP, shiftDate } = page;
@@ -171,7 +171,9 @@ export function createQueries(page) {
     regions: { select: { Region: 'fct_region.REGIONID' }, orderBy: ['Region'] },
     regionNames: { select: { region: 'dim_region.Region', state: 'dim_region.State' }, where: [['dim_region.State', 'notBlank']] },
     fuels: { select: { fuel: FUEL }, where: [[FUEL, 'notBlank']], orderBy: ['fuel'] },
-    allDuids: { select: { DUID: 'dim_duid.DUID', Region: 'dim_duid.Region', fuel: FUEL }, orderBy: ['DUID'] },
+    allDuids: { select: { DUID: 'dim_duid.DUID', Region: 'dim_duid.Region', fuel: FUEL, station: 'dim_duid.StationName' }, orderBy: ['DUID'] },
+    // The units that have a day in the daily table: what the filter lists are cut to.
+    unitsWithData: { select: { DUID: 'dim_duid.DUID', mwh: 'Average MWh a day' }, orderBy: ['DUID'] },
     newestDate: { select: { d: { max: 'fct_summary.date' } } },
     oldestDate: { select: { d: { min: 'dim_calendar.date' } } },
 
