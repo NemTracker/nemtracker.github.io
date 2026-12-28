@@ -13,8 +13,8 @@
 //
 // First, an EXISTS a condition reads, correlated to a row, is an apply too: the row's count of
 // the relation's rows, a blank when there is none.
-import * as P from '../plan.js?v=12905a0';
-import { clone } from './clone.js?v=12905a0';
+import * as P from '../plan.js?v=14938ef';
+import { clone } from './clone.js?v=14938ef';
 
 export function decorrelate(root) {
   const u = new Unnest();
