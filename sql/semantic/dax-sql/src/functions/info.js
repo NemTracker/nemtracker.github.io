@@ -9,10 +9,10 @@
 // The INFO.VIEW functions take no argument and list names instead of IDs; they are the only ones a
 // member of a role may call, and object-level security hides from them what it hides. The others
 // take restrictions: pairs of a column name and a value, rows with that value kept.
-import * as ir from '../ir.js?v=66bf66a';
-import { semantic } from '../errors.js?v=66bf66a';
-import { parseExpression, parseQuery } from '../parser.js?v=66bf66a';
-import { SCALAR, TABLE, MODIFIERS } from './index.js?v=66bf66a';
+import * as ir from '../ir.js?v=e44b254';
+import { semantic } from '../errors.js?v=e44b254';
+import { parseExpression, parseQuery } from '../parser.js?v=e44b254';
+import { SCALAR, TABLE, MODIFIERS } from './index.js?v=e44b254';
 
 const lc = s => String(s).toLowerCase();
 const ROW_NUMBER = 'RowNumber-2662979B-1795-4F74-8F37-6A1BA8059B61';
@@ -46,6 +46,7 @@ function catalog(model) {
     const add = c => { c.hierarchy = id(); c.storage = id(); T.columns.push(c); cat.columns.push(c); };
     add({ id: id(), table: T, name: ROW_NUMBER, kind: 'rownumber', type: 'int', isKey: !keyed, def: {} });
     for (const cd of td.columns ?? []) {
+      if (cd.internal) continue;
       const kind = cd.dax != null ? 'calculated' : td.dax != null ? 'calctable' : 'data';
       const c = { id: id(), table: T, name: cd.name, kind, type: DATA_TYPE[cd.type] ? cd.type : 'variant', isKey: !!cd.key, def: cd, col: t.colMap.get(lc(cd.name)) };
       add(c);

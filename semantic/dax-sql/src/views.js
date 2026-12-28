@@ -12,7 +12,8 @@
 //   SHOW SEMANTIC VIEWS
 //   SHOW SEMANTIC DIMENSIONS IN v [FOR METRIC m]
 //   SHOW SEMANTIC METRICS IN v
-//   DESCRIBE v
+//   DESCRIBE v                          DuckDB's column list
+//   DESCRIBE SEMANTIC VIEW v            the view and its members, with context and SQL references
 //   any other statement: each model query compiled in place (compileStatement), and each
 //   (DESCRIBE v) or (SHOW SEMANTIC ...) in it replaced by its rows, so they read as subqueries
 //
@@ -32,9 +33,9 @@
 //                      throw CATALOG for it, rewrite does not.
 // Errors are DaxError: SYNTAX for a statement that does not read, CATALOG for a view that is
 // missing (a statement that reads one: SHOW, DESCRIBE, a query) or already there (define).
-import { DaxError } from './errors.js?v=865c03c';
-import { nameParts, spliceStatement, numberMarkers } from './sql.js?v=865c03c';
-import { checkOptions, input, VIEWS, DEFINE, DROP, NAMES } from './options.js?v=865c03c';
+import { DaxError } from './errors.js?v=e44b254';
+import { fromClause, nameParts, spliceStatement, numberMarkers } from './sql.js?v=e44b254';
+import { checkOptions, input, VIEWS, DEFINE, UPDATE, DROP, NAMES, REWRITE } from './options.js?v=e44b254';
 
 const lc = s => String(s).toLowerCase();
 const str = s => (s == null ? 'NULL' : `'${String(s).replace(/'/g, "''")}'`);
@@ -187,33 +188,57 @@ function rows(columns, list, tsql = false) {
 
 const ITEM_COLUMNS = [['database_name', 'VARCHAR'], ['schema_name', 'VARCHAR'], ['view_name', 'VARCHAR'], ['table_name', 'VARCHAR'],
   ['name', 'VARCHAR'], ['data_type', 'VARCHAR'], ['expression', 'VARCHAR'], ['format_string', 'VARCHAR'], ['hidden', 'BOOLEAN'],
-  ['comment', 'VARCHAR']];
+  ['comment', 'VARCHAR'], ['ai_context', 'VARCHAR']];
 const VIEW_COLUMNS = [['database_name', 'VARCHAR'], ['schema_name', 'VARCHAR'], ['view_name', 'VARCHAR'], ['path', 'VARCHAR'],
-  ['tables_from', 'VARCHAR']];
+  ['tables_from', 'VARCHAR'], ['comment', 'VARCHAR'], ['ai_context', 'VARCHAR']];
 const DESCRIBE_COLUMNS = [['column_name', 'VARCHAR'], ['column_type', 'VARCHAR'], ['null', 'VARCHAR'], ['key', 'VARCHAR'],
   ['default', 'VARCHAR'], ['extra', 'VARCHAR']];
+const SEMANTIC_COLUMNS = [...DESCRIBE_COLUMNS, ['database_name', 'VARCHAR'], ['schema_name', 'VARCHAR'], ['view_name', 'VARCHAR'],
+  ['table_name', 'VARCHAR'], ['name', 'VARCHAR'], ['format_string', 'VARCHAR'], ['hidden', 'BOOLEAN'],
+  ['comment', 'VARCHAR'], ['ai_context', 'VARCHAR'], ['sql_reference', 'VARCHAR']];
 
 // A measure's type: describe()'s, the compiler's for the measure alone.
 const measureType = (v, m) => m.type;
+const jsonOf = v => (v != null ? JSON.stringify(v) : null);
 
 // (What a host may list of a model is the compiler's describe(): the views read nothing else.)
 function dimensions(v, tables = v.compiler.describe().tables) {
-  return tables.flatMap(t => t.columns.map(c => [v.db, v.schema, v.name, t.name, c.name, duckType(c.type), c.expression, null, t.hidden, null]));
+  return tables.flatMap(t => t.columns.map(c => [v.db, v.schema, v.name, t.name, c.name, duckType(c.type), c.expression, c.formatString, t.hidden || c.hidden, c.description, jsonOf(c.aiContext)]));
 }
 
 function metrics(v) {
   return v.compiler.describe().measures.map(m =>
-    [v.db, v.schema, v.name, m.table, m.name, duckType(measureType(v, m)), m.expression, m.formatString, false, null]);
+    [v.db, v.schema, v.name, m.table, m.name, duckType(measureType(v, m)), m.expression, m.formatString, m.hidden, m.description, jsonOf(m.aiContext)]);
 }
 
-function describe(v, tsql) {
+function describe(v, tsql, viewRef = null) {
   const list = [];
   const d = v.compiler.describe();
-  for (const t of d.tables) {
-    for (const c of t.columns) list.push([`${t.name}.${c.name}`, duckType(c.type), c.nullable ? 'YES' : 'NO', c.unique ? 'PRI' : null, null, 'column']);
+  const counts = new Map();
+  if (viewRef != null) {
+    list.push([v.name, null, null, null, null, 'view', v.db, v.schema, v.name, null, v.name, null, null,
+      d.description, jsonOf(d.aiContext), viewRef]);
+    // Hidden columns still participate in name resolution.
+    for (const t of d.tables) for (const c of t.columns) counts.set(lc(c.name), (counts.get(lc(c.name)) ?? 0) + 1);
   }
-  for (const m of d.measures) list.push([m.name, duckType(measureType(v, m)), 'YES', null, null, 'measure']);
-  return rows(DESCRIBE_COLUMNS, list, tsql);
+  for (const t of d.tables) {
+    for (const c of t.columns) {
+      const row = [`${t.name}.${c.name}`, duckType(c.type), c.nullable ? 'YES' : 'NO', c.unique ? 'PRI' : null, null, 'column'];
+      if (viewRef != null) {
+        const prefix = counts.get(lc(c.name)) > 1 ? `${ident(t.name)}.` : '';
+        row.push(v.db, v.schema, v.name, t.name, c.name, c.formatString, t.hidden || c.hidden,
+          c.description, jsonOf(c.aiContext), prefix + ident(c.name));
+      }
+      list.push(row);
+    }
+  }
+  for (const m of d.measures) {
+    const row = [m.name, duckType(measureType(v, m)), 'YES', null, null, 'measure'];
+    if (viewRef != null) row.push(v.db, v.schema, v.name, m.table, m.name, m.formatString, m.hidden,
+      m.description, jsonOf(m.aiContext), `AGG(${ident(m.name)})`);
+    list.push(row);
+  }
+  return rows(viewRef == null ? DESCRIBE_COLUMNS : SEMANTIC_COLUMNS, list, tsql);
 }
 
 // Where a statement's query starts when something comes before it (EXPLAIN, DESCRIBE,
@@ -240,7 +265,7 @@ const part = s => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s) ? s : ident(s));
 // is then not a view's, and goes to the engine as written. Its own calls (get, drop) are unchanged.
 // `dialect`: the SQL the views' queries and the inspecting statements are written in, as
 // createCompiler takes it ('duckdb' by default).
-// `viewColumns`: a host's own columns of SHOW SEMANTIC VIEWS, after the five, [[name, SQL type]]
+// `viewColumns`: a host's own columns of SHOW SEMANTIC VIEWS, after the built-in columns, [[name, SQL type]]
 // (the DuckDB extension's data_as_of): a view's values given to define (`columns`) or annotate
 // (they change after it is defined), NULL where none is.
 export function makeViews(createCompiler, options = {}) {
@@ -257,13 +282,11 @@ export function makeViews(createCompiler, options = {}) {
     }
     return Object.fromEntries(Object.entries(values ?? {}).map(([k, x]) => [lc(k), x]));
   };
-  // The views, by their full name, lower-cased: `name`, or `schema.name` for a view defined in
-  // a schema of its own (one other than 'main') — two models of one name are two views, as
-  // long as their schemas differ. Each { db, schema, name, parts, sqlName, path, tablesFrom,
-  // compiler }; `sqlName` is how SQL names it in full.
+  // Store all three parts, even when a statement can leave the database or main schema out.
   const views = new Map();
   const partsOf = (name, schema) => (schema && lc(schema) !== 'main' ? [String(schema), String(name)] : [String(name)]);
-  const keyOf = parts => parts.map(lc).join('\u0000');
+  const keyOf = (db, schema, name) => [db ?? home ?? 'memory', schema ?? 'main', name].map(lc).join('\u0000');
+  const withParts = ref => [...views.values()].filter(v => v.parts.length === ref.length && v.parts.every((p, i) => lc(p) === ref[i]));
 
   // A view's names in full: db.name for one of the schema main as db.main.name too, so
   // `main.v` and `memory.main.v` reach it as `v` and `memory.v` do.
@@ -277,9 +300,9 @@ export function makeViews(createCompiler, options = {}) {
   // and an error when the part fits more than one, naming them.
   function resolve(name) {
     const ref = nameParts(name).map(lc);
-    const exact = views.get(ref.join('\u0000'));
-    if (exact) return exact;
-    const fits = [...views.values()].filter(v => fulls(v).some(full => endsWith(full, ref)));
+    if (ref.length === 3) return views.get(keyOf(...ref)) ?? null;
+    const exact = withParts(ref);
+    const fits = exact.length ? exact : [...views.values()].filter(v => fulls(v).some(full => endsWith(full, ref)));
     if (fits.length > 1) {
       throw fail(`semantic view ${ref.join('.')} is ambiguous: name it in full — ${fits.map(v => v.sqlName).join(', ')}`, 'CATALOG');
     }
@@ -319,7 +342,7 @@ export function makeViews(createCompiler, options = {}) {
     const word = (t, re) => t?.t === 'word' && re.test(t.v);
     for (const { toks } of statements(String(sql))) {
       for (let k = 0; k < toks.length; k++) {
-        if (word(toks[k], /^(FROM|JOIN)$/i)) at(toks, k + 1);
+        if (fromClause(toks, k) || word(toks[k], /^JOIN$/i)) at(toks, k + 1);
         else if (word(toks[k], /^IN$/i) && toks.slice(Math.max(0, k - 3), k).some(t => word(t, /^(DIMENSIONS|METRICS)$/i))) at(toks, k + 1);
         else if (word(toks[k], /^(DESCRIBE|DESC)$/i)) at(toks, word(toks[k + 1], /^SEMANTIC$/i) && word(toks[k + 2], /^VIEW$/i) ? k + 3 : k + 1);
         else if (word(toks[k], /^REFRESH$/i) && word(toks[k + 1], /^SEMANTIC$/i) && word(toks[k + 2], /^VIEW$/i)) at(toks, k + 3);
@@ -343,10 +366,11 @@ export function makeViews(createCompiler, options = {}) {
   // does not read (or `error` says why it could not be read), the view is kept with that error,
   // listed, and every statement that reads it fails with it; it replaces one of its name.
   function define(name, model, given = {}) {
-    const { path = null, db = home ?? 'memory', schema = 'main', mode = 'create', tablesFrom = 'search path', columns = {}, error = null, ...options } = checkOptions('define', given, DEFINE);
+    const { path = null, db: database, schema: space, mode = 'create', tablesFrom = 'search path', columns = {}, error = null, ...options } = checkOptions('define', given, DEFINE);
+    const db = database ?? home ?? 'memory', schema = space ?? 'main';
     const values = columnValues('define', columns);
     const parts = partsOf(name, schema);
-    const key = keyOf(parts);
+    const key = keyOf(db, schema, name);
     const old = views.get(key);
     if (old && mode === 'create') throw fail(`semantic view ${old.sqlName} already exists`, 'CATALOG');
     if (old && mode === 'if_not_exists') return 'exists';
@@ -358,7 +382,12 @@ export function makeViews(createCompiler, options = {}) {
         why = e.message;
       }
     }
-    views.set(key, { db, schema, name, parts, sqlName: parts.map(part).join('.'), path, tablesFrom, compiler, columns: values, ...(why != null ? { error: String(why) } : {}) });
+    views.set(key, { db, schema, name, parts, path, tablesFrom, compiler, columns: values, ...(why != null ? { error: String(why) } : {}),
+      get sqlName() {
+        // DROP and REFRESH return a name the host can resolve even after another database opens.
+        return (withParts(parts.map(lc)).length > 1 ? [db, schema, name] : parts).map(part).join('.');
+      },
+    });
     return 'created';
   }
 
@@ -370,6 +399,23 @@ export function makeViews(createCompiler, options = {}) {
     v.columns = { ...v.columns, ...columnValues('annotate', values) };
   }
 
+  // Update tableSource, tablesFrom, and/or host columns in place without rebuilding Model.
+  function update(name, given = {}) {
+    const { tableSource, tablesFrom, columns } = checkOptions('update', given, UPDATE);
+    const v = resolve(name);
+    if (!v) throw fail(`semantic view ${nameParts(name).join('.')} does not exist`, 'CATALOG');
+    if (Object.hasOwn(given ?? {}, 'tablesFrom')) v.tablesFrom = tablesFrom ?? 'search path';
+    if (columns !== undefined) v.columns = { ...v.columns, ...columnValues('update', columns) };
+    if (Object.hasOwn(given ?? {}, 'tableSource') && v.compiler) v.compiler.setTableSource(tableSource);
+  }
+
+  // Merge newly discovered data facts (orphans, trailingSpaces, mixedCase) into a view's compiler in place.
+  function setFacts(name, facts) {
+    const v = resolve(name);
+    if (!v) throw fail(`semantic view ${nameParts(name).join('.')} does not exist`, 'CATALOG');
+    usable(v).compiler.setFacts(facts);
+  }
+
   function drop(name, given = {}) {
     const { ifExists = false } = checkOptions('drop', given, DROP);
     const v = resolve(name);
@@ -377,7 +423,7 @@ export function makeViews(createCompiler, options = {}) {
       if (ifExists) return false;
       throw fail(`semantic view ${nameParts(name).join('.')} does not exist`, 'CATALOG');
     }
-    views.delete(keyOf(v.parts));
+    views.delete(keyOf(v.db, v.schema, v.name));
     return true;
   }
 
@@ -399,8 +445,9 @@ export function makeViews(createCompiler, options = {}) {
       const mode = replace ? 'replace' : ifNotExists ? 'if_not_exists' : 'create';
       // Whether one of the name is defined: the host carries the statement out (define throws
       // CATALOG for a CREATE of a view that exists), so whether that is an error is its call.
-      const exists = views.has(keyOf(partsOf(name, schema)));
-      return { create: { db: parts.length === 3 ? parts[0] : null, schema, name, path, mode, exists } };
+      const db = parts.length === 3 ? parts[0] : null;
+      const exists = views.has(keyOf(db, schema, name));
+      return { create: { db, schema, name, path, mode, exists } };
     }
     if (r.word('DROP')) {
       if (!r.words('SEMANTIC', 'VIEW')) return null;
@@ -416,7 +463,10 @@ export function makeViews(createCompiler, options = {}) {
       if (!r.word('SEMANTIC')) return null;
       if (r.word('VIEWS')) {
         r.end();
-        const list = [...views.values()].map(v => [v.db, v.schema, v.name, v.path, v.tablesFrom, ...viewColumns.map(([n]) => v.columns?.[lc(n)] ?? null)]);
+        const list = [...views.values()].map(v => {
+          const m = v.compiler?.model;
+          return [v.db, v.schema, v.name, v.path, v.tablesFrom, m?.description ?? null, jsonOf(m?.aiContext), ...viewColumns.map(([n]) => v.columns?.[lc(n)] ?? null)];
+        });
         return { sql: rows(showColumns, list, tsql) };
       }
       const dims = r.word('DIMENSIONS');
@@ -450,7 +500,9 @@ export function makeViews(createCompiler, options = {}) {
       if (r.words('SEMANTIC', 'VIEW')) {
         const parts = r.qualified();
         r.end();
-        return { sql: describe(usable(view(parts)), tsql) };
+        const v = usable(view(parts));
+        const ref = [...parts.slice(0, -1), v.name].map(ident).join('.');
+        return { sql: describe(v, tsql, ref) };
       }
       let parts;
       try {
@@ -469,12 +521,12 @@ export function makeViews(createCompiler, options = {}) {
   // A query's text, its model queries compiled in place; the same text when it names no view.
   // A view is named after FROM or JOIN, in full or in part (`ws.model`, `model`); each way it
   // is written is compiled as written, so the compiled text matches the query's own.
-  function compiled(text, toks) {
+  function compiled(text, toks, probeOpts = null, collected = null) {
     const found = new Map();   // the name as written (lower-cased) -> [view, its parts]
     const isName = t => t?.t === 'word' || t?.t === 'name';
     const isDot = t => t?.t === 'sym' && t.v === '.';
     for (let k = 0; k < toks.length; k++) {
-      if (toks[k].t !== 'word' || !/^(FROM|JOIN)$/i.test(toks[k].v) || !isName(toks[k + 1])) continue;
+      if (!(fromClause(toks, k) || (toks[k].t === 'word' && /^JOIN$/i.test(toks[k].v))) || !isName(toks[k + 1])) continue;
       const parts = [toks[k + 1].v];
       let e = k + 1;
       while (isDot(toks[e + 1]) && isName(toks[e + 2])) { parts.push(toks[e + 2].v); e += 2; }
@@ -490,8 +542,12 @@ export function makeViews(createCompiler, options = {}) {
     let aliases = 0;
     const relations = [];
     for (const [v, parts] of found.values()) {
-      const r = v.compiler.statementRelations(text, parts, aliases);
-      if (r.whole) return r.whole.sql;
+      const r = v.compiler.statementRelations(text, parts, aliases, probeOpts);
+      if (r.whole) {
+        if (collected) for (const p of r.whole.probes ?? []) if (!collected.has(p.key)) collected.set(p.key, p);
+        return r.whole.sql;
+      }
+      if (collected) for (const rel of r.relations) for (const p of rel.probes ?? []) if (!collected.has(p.key)) collected.set(p.key, p);
       aliases = r.aliases;
       relations.push(...r.relations);
     }
@@ -502,7 +558,7 @@ export function makeViews(createCompiler, options = {}) {
   // it lists, so they can be read as subqueries; and each (DESCRIBE | EXPLAIN | SUMMARIZE <query>)
   // with its query compiled, the word kept (a client wraps a statement so: DuckDB's Python
   // client shows a relation as SELECT * FROM (<its text>)).
-  function nested(s) {
+  function nested(s, probeOpts = null, collected = null) {
     const { toks } = s;
     const found = [];
     for (let k = 0; k < toks.length; k++) {
@@ -520,7 +576,7 @@ export function makeViews(createCompiler, options = {}) {
       const own = ownStatement(inner);
       if (own?.sql) found.push({ start, end, sql: own.sql });
       // (DESCRIBE SELECT ...), (EXPLAIN SELECT ...): the query after the prefix compiled.
-      else if (!own) found.push({ start, end, sql: statementSql({ text: s.text.slice(start, end), toks: inner, start: toks[k].end }) });
+      else if (!own) found.push({ start, end, sql: statementSql({ text: s.text.slice(start, end), toks: inner, start: toks[k].end }, probeOpts, collected) });
       k = e;
     }
     let out = s.text;
@@ -530,18 +586,20 @@ export function makeViews(createCompiler, options = {}) {
 
   // A statement that is not the views' own, as the engine runs it: the query after any prefix
   // compiled as a statement of its own, so that a model query can follow EXPLAIN or AS.
-  function statementSql(s) {
+  function statementSql(s, probeOpts = null, collected = null) {
     const first = s.toks[0];
     const k = first?.t === 'word' && !/^(SELECT|WITH)$/i.test(first.v) ? queryStart(s.toks) : -1;
-    if (k < 0) return compiled(nested(s), s.toks);
+    if (k < 0) return compiled(nested(s, probeOpts, collected), s.toks, probeOpts, collected);
     const at = s.toks[k].at;
     const head = { text: s.text.slice(0, at - s.start), toks: s.toks.slice(0, k), start: s.start };
     const tail = { text: s.text.slice(at - s.start), toks: s.toks.slice(k), start: at };
-    return nested(head) + compiled(nested(tail), tail.toks);
+    return nested(head, probeOpts, collected) + compiled(nested(tail, probeOpts, collected), tail.toks, probeOpts, collected);
   }
 
   // One entry per statement, or null when nothing in the text is a view's.
-  function rewrite(sql) {
+  function rewrite(sql, given = {}) {
+    const checked = checkOptions('rewrite', given, REWRITE);
+    const probeOpts = checked.probes ? checked : null;
     let changed = false;
     const out = [];
     for (const s of statements(String(sql))) {
@@ -551,9 +609,10 @@ export function makeViews(createCompiler, options = {}) {
         out.push(own);
         continue;
       }
-      const c = statementSql(s);
+      const collected = probeOpts ? new Map() : null;
+      const c = statementSql(s, probeOpts, collected);
       if (c !== s.text) changed = true;
-      out.push({ sql: c });
+      out.push(collected ? { sql: c, probes: [...collected.values()] } : { sql: c });
     }
     return changed ? out : null;
   }
@@ -561,6 +620,8 @@ export function makeViews(createCompiler, options = {}) {
   return {
     define,
     annotate,
+    update,
+    setFacts,
     drop,
     names,
     // A view by its name, in full or in part (an error when the part fits more than one).

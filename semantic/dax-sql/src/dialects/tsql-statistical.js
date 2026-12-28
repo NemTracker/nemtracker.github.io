@@ -4,7 +4,7 @@
 // subqueries), Wichura's AS 241 rational approximation for normal quantiles, and 4 Newton steps
 // in a flat CROSS APPLY + OPENJSON pipeline so Fabric neither expands projections exponentially
 // nor plans correlated TVFs on column inputs.
-import { NAN } from './tsql-math.js?v=66bf66a';
+import { NAN } from './tsql-math.js?v=e44b254';
 
 const fl = x => `CAST(${x} AS FLOAT)`;
 const LANCZOS = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,

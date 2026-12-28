@@ -4,9 +4,9 @@
 // zero an error, and its own names for the date functions. Each relation a SELECT reads is a CTE
 // of its own (no MATERIALIZED), a value is written where it is read, a blank-safe key is
 // IS NOT DISTINCT FROM.
-import { Dialect } from './base.js?v=66bf66a';
-import { semantic } from '../errors.js?v=66bf66a';
-import { generalNumber, generalDate, dateSerial, serialDate, e14 } from './arrow-format.js?v=66bf66a';
+import { Dialect } from './base.js?v=e44b254';
+import { semantic } from '../errors.js?v=e44b254';
+import { generalNumber, generalDate, dateSerial, serialDate, e14 } from './arrow-format.js?v=e44b254';
 
 const UNIT_SQL = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 const fl = x => `CAST(${x} AS DOUBLE PRECISION)`;
@@ -32,8 +32,6 @@ export class ArrowDialect extends Dialect {
   subqueryInCase = true;
   // A CASE's branches no row takes are computed too: DAX's runtime errors are blanks.
   computesEveryBranch = true;
-  // A series whose bounds are a row's: read off that row by scalar subqueries.
-  seriesBoundsAsSubqueries = true;
   isNotDistinct(a, b) { return `(${a} IS NOT DISTINCT FROM ${b})`; }
   standard(name, a, nodes) {
     const [x, y, z] = a;
@@ -57,6 +55,13 @@ export class ArrowDialect extends Dialect {
       case 'extract_dow': return `CAST(EXTRACT(DOW FROM ${x}) AS BIGINT)`;
       case 'make_date': return `make_date(${a.map(v => `CAST(${v} AS INTEGER)`).join(', ')})`;
       case 'split_part': return `split_part(${x}, ${y}, CAST(${z} AS INTEGER))`;
+      case 'trim': if (a.length === 2) return `TRIM(BOTH ${y} FROM ${x})`; break;
+      case 'ltrim': return a.length === 2 ? `ltrim(${x}, ${y})` : `ltrim(${x})`;
+      case 'rtrim': return a.length === 2 ? `rtrim(${x}, ${y})` : `rtrim(${x})`;
+      case 'like': return `(${x} LIKE ${y})`;
+      case 'regexp_like': return `regexp_like(${x}, ${y})`;
+      case 'regexp_extract': return `CASE WHEN regexp_like(${x}, ${y}) THEN regexp_extract(${x}, ${y}) END`;
+      case 'regexp_count': return `CAST(length(regexp_replace(${x}, ${y}, 'X', 'g')) - length(regexp_replace(${x}, ${y}, '', 'g')) AS BIGINT)`;
       case 'date_diff_microsecond': return `CAST(round((EXTRACT(EPOCH FROM ${y}) - EXTRACT(EPOCH FROM ${x})) * 1000000) AS BIGINT)`;
       case 'add_microseconds': return `(${x} + ${y} * INTERVAL '1 microsecond')`;
       // Whole-number division.
@@ -144,7 +149,7 @@ export class ArrowDialect extends Dialect {
       case 'row': return `ROW(${a.join(', ')})`;
       // math
       case 'abs': case 'sign': case 'sqrt': case 'exp': case 'ln': return `${name}(${x})`;
-      case 'log10': return `log(${x})`;
+      case 'log10': return `log10(${x})`;
       case 'gcd': case 'lcm': return `${name}(${a.map(v => `CAST(${v} AS BIGINT)`).join(', ')})`;
       case 'log': return `(ln(${x}) / ln(${y}))`;
       case 'power': return `power(${fl(x)}, ${y})`;
@@ -283,7 +288,7 @@ export class ArrowDialect extends Dialect {
       // extra.exact: a sum of floating-point values as a DECIMAL's, the same in any order
       // (duckdb.js).
       case 'sum': return extra.exact && extra.t === 'double'
-        ? `CAST(SUM(CAST(${x} AS DECIMAL(38,15)))${f} AS DOUBLE PRECISION)` : `SUM(${x})${f}`;
+        ? (extra.keep ? `SUM(CAST(${x} AS DECIMAL(38,15)))${f}` : `CAST(SUM(CAST(${x} AS DECIMAL(38,15)))${f} AS DOUBLE PRECISION)`) : `SUM(${x})${f}`;
       // A sum of fixed decimals: each rounded to four places, and an error if one is out of
       // range, the range checked once, on the largest.
       case 'sum_currency': return `CASE WHEN MAX(abs(${x}))${f} >= 922337203685477.5808 THEN ${this.err(this.str(ERR_FIXED), 'decimal', `MAX(abs(${x}))${f} >= 922337203685477.5808`)} ELSE SUM(round(CAST(${x} AS NUMERIC), 4))${f} END`;

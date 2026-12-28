@@ -1,8 +1,8 @@
-// The query plan as a Substrait plan (https://substrait.io, the specification on main: v0.109),
+// The query plan as a Substrait plan (https://substrait.io, the specification on main: v0.110),
 // in its JSON form: what every dialect's SQL is written from (substrait-read.js reads it back).
 // Each relation and scalar is a Substrait relation or expression, each function one of
 // Substrait's own extension functions (comparison, boolean, arithmetic, rounding, logarithmic,
-// string, datetime, aggregate, table): no function of dax-sql's.
+// string, datetime, aggregate, table), except for the explicitly namespaced DAX scalar extensions.
 //
 // A plan function no single standard function means (DATEDIFF, TRUNC, EDATE, a part of a text,
 // FORMAT, ...) is a named lambda (Plan.named_lambdas): its body is its definition in standard
@@ -27,8 +27,9 @@
 //                         ('i64', 'fp64', 'string', 'bool', 'date', 'timestamp', 'decimal(19,4)');
 //                         by default from the model's columns
 
-export const VERSION = { minorNumber: 109, producer: 'dax-sql' };
+export const VERSION = { minorNumber: 110, producer: 'dax-sql' };
 export const URN = {
+  dax: 'extension:dax-sql:dax_scalar',
   comparison: 'extension:io.substrait:functions_comparison',
   boolean: 'extension:io.substrait:functions_boolean',
   arithmetic: 'extension:io.substrait:functions_arithmetic',
@@ -55,17 +56,16 @@ export const FNS = {
   round: ['rounding', 'round'], floor: ['rounding', 'floor'], ceil: ['rounding', 'ceil'], log10: ['logarithmic', 'log10'], ln: ['logarithmic', 'ln'],
   greatest: ['comparison', 'greatest'], least: ['comparison', 'least'],
   upper: ['string', 'upper'], lower: ['string', 'lower'], replace: ['string', 'replace'], strpos: ['string', 'strpos'], substring: ['string', 'substring'],
-  length: ['string', 'char_length'], left: ['string', 'left'], right: ['string', 'right'], trim: ['string', 'trim'], rtrim: ['string', 'rtrim'], contains: ['string', 'contains'],
-  regexp_replace: ['string', 'regexp_replace'], rept: ['string', 'repeat'], fact: ['arithmetic', 'factorial'],
+  length: ['string', 'char_length'], left: ['string', 'left'], right: ['string', 'right'], trim: ['string', 'trim'], ltrim: ['string', 'ltrim'], rtrim: ['string', 'rtrim'], contains: ['string', 'contains'], like: ['string', 'like'],
+  regexp_replace: ['string', 'regexp_replace'], regexp_extract: ['string', 'regexp_match_substring'], regexp_count: ['string', 'regexp_count_substring'], rept: ['string', 'repeat'], fact: ['arithmetic', 'factorial'],
+  isnan: ['comparison', 'is_nan'],
 };
-// dax-sql's own functions: none.
-export const EXTENSION = {};
 export const AGGS = {
   sum: ['arithmetic', 'sum'], avg: ['arithmetic', 'avg'], min: ['arithmetic', 'min'], max: ['arithmetic', 'max'], product: ['arithmetic', 'product'],
   median: ['arithmetic', 'median'], stdev_s: ['arithmetic', 'std_dev'], stdev_p: ['arithmetic', 'std_dev'], var_s: ['arithmetic', 'variance'], var_p: ['arithmetic', 'variance'],
   count_values: ['aggregate', 'count'], count_star: ['aggregate', 'count'], count_distinct: ['aggregate', 'count'], string_agg: ['string', 'string_agg'],
 };
-export const WINDOWS = { row_number: ['arithmetic', 'row_number'], rank: ['arithmetic', 'rank'], dense_rank: ['arithmetic', 'dense_rank'], count: ['aggregate', 'count'] };
+export const WINDOWS = { row_number: ['arithmetic', 'row_number'], rank: ['arithmetic', 'rank'], dense_rank: ['arithmetic', 'dense_rank'], count: ['aggregate', 'count'], sum: ['arithmetic', 'sum'] };
 
 const N = 'NULLABILITY_NULLABLE', REQ = 'NULLABILITY_REQUIRED';
 // The plan's types as Substrait's; a blank or a variant (none in Substrait) is a text.
@@ -78,14 +78,18 @@ export function type(kind, nn = false) {
   return { [kind]: { nullability } };
 }
 const typeOf = (t, nn) => type(KIND[t] ?? 'string', nn);
+export function sortZero(t) {
+  const zero = { literal: { i64: '0' } };
+  if (t === 'int') return zero;
+  if (t === 'double' || t === 'decimal') return { cast: { type: typeOf(t), input: zero, failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } };
+  return null;
+}
 // The plan type a Substrait type reads back as.
 export function kindOf(ty) {
   const [k, v] = Object.entries(ty)[0];
   const t = { i64: 'int', i32: 'int', fp64: 'double', string: 'string', bool: 'bool', precisionTimestamp: 'datetime', date: 'date', decimal: 'decimal' }[k] ?? 'string';
   return { t, nn: v?.nullability === REQ };
 }
-// A column's name as its relation outputs it (a hint): name#id:type, ! when never blank.
-export const colName = c => `${c.name}#${c.id}:${c.t}${c.nn ? '!' : ''}`;
 const field = i => ({ selection: { directReference: { structField: i ? { field: i } : {} }, rootReference: {} } });
 const range = (from, n) => Array.from({ length: n }, (_, i) => from + i);
 const FIRST_DAY = -719162;   // 0001-01-01, in days from 1970-01-01
@@ -107,8 +111,10 @@ export function readType(x) {
     // A date and time written as a date alone: Substrait's date (the plan's datetime, a `typed`).
     case 'lit': return x.t === 'datetime' && /^\d{4}-\d\d-\d\d$/.test(String(x.v)) ? 'date' : real(x.t);
     case 'exists': return 'bool';
-    case 'case': return readType(x.w[0][1]);
+    case 'case': return x.w.map(c => c[1].t).find(t => t !== 'blank') ?? x.e.t;
     case 'pop':
+      // Dialect extension calls carry their Substrait output type, not a named lambda.
+      if (x.op === 'call' && x.name.startsWith('dax_')) return real(x.t);
       if (asLambda(x)) return x.t;
       if (x.op === 'cast') return real(x.to);
       return real(x.t);
@@ -117,6 +123,13 @@ export function readType(x) {
 }
 
 export function toSubstrait(plan, options = {}) {
+  // Number columns within this export, not by the process-wide allocation order.
+  const columns = new Map();
+  const columnId = c => {
+    if (!columns.has(c)) columns.set(c, columns.size + 1);
+    return columns.get(c);
+  };
+  const colName = c => `${c.name}#${columnId(c)}:${c.t}${c.nn ? '!' : ''}`;
   const tableName = options.tableName ?? (t => t.source?.entity ?? t.name);
   const tableSchema = options.tableSchema ?? (t => t.columns.filter(c => !c.expr).map(c => ({ name: c.source ?? c.name, type: KIND[c.type] ?? 'string' })));
   const urns = new Map(), fns = new Map();
@@ -243,12 +256,16 @@ export function toSubstrait(plan, options = {}) {
     const args = x.a.slice(0, x.argc), body = x.a[x.argc];
     const free = [...refs(body)].filter(c => !args.some(a => a.k === 'ref' && a.col === c));
     const at = new Map(args.map((a, i) => [a, i]));
+    // A column an argument reads as it is: that argument, wherever the body reads the column.
+    args.forEach((a, i) => { if (a.k === 'ref' && !at.has(a.col)) at.set(a.col, i); });
     free.forEach((c, j) => at.set(c, x.argc + j));
     const ps = [...args.map(a => typeOf(readType(a))), ...free.map(c => typeOf(c.t))];
     // The body over the parameters: its arguments (as written) and the columns it reads.
     const B = y => {
       if (at.has(y)) return param(at.get(y));
       if (y.k === 'ref' && at.has(y.col)) return param(at.get(y.col));
+      // A defined function in the body: its own body, over the same parameters.
+      if (y.k === 'pop' && y.op === 'defined') return B(y.a[y.argc]);
       const v = withParams(y, B);
       const t = readType(y);
       return y.t !== undefined && y.t !== t && y.k !== 'ref' ? invoke(`typed/1:${y.t}`, [typeOf(t)], param(0), [v]) : v;
@@ -328,6 +345,7 @@ export function toSubstrait(plan, options = {}) {
       return call(['string', 'regexp_match_substring'], [p[0], { literal: { string: `(?:^|${sep})([^${sep}]*)` } }, I(1), p[2], I(1)], 'string');
     },
     substring_from: p => call(['string', 'substring'], [p[0], p[1], call(['string', 'char_length'], [p[0]], 'int')], 'string'),
+    regexp_like: p => call(['comparison', 'is_not_null'], [call(['string', 'regexp_match_substring'], [p[0], p[1]], 'string')], 'bool'),
     add_days: (p, x) => call(['datetime', 'add'], [p[0], interval(p[1], DAY1)], x.t),
     add_months: (p, x) => call(['datetime', 'add'], [p[0], interval(p[1], MONTH1)], x.t),
     // DAX's runtime error: its message (a text no number reads as) cast to a number, which fails.
@@ -338,9 +356,15 @@ export function toSubstrait(plan, options = {}) {
     now: () => local({ executionContextVariable: { currentTimezone: { nullability: REQ } } }),
     utcnow: () => local({ literal: { string: 'Etc/UTC' } }),
     utctoday: () => ({ cast: { type: typeOf('datetime', true), input: { cast: { type: { date: { nullability: REQ } }, input: local({ literal: { string: 'Etc/UTC' } }), failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } }, failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } }),
+    // A value of mixed kinds (a text in Substrait: KIND) as a number, blank when it reads as none;
+    // as a text, blank when it reads as a number.
+    variant_number: p => ({ cast: { type: typeOf('double'), input: p[0], failureBehavior: 'FAILURE_BEHAVIOR_RETURN_NULL' } }),
+    variant_text: p => ({ ifThen: { ifs: [{ if: call(['comparison', 'is_null'], [{ cast: { type: typeOf('double'), input: p[0], failureBehavior: 'FAILURE_BEHAVIOR_RETURN_NULL' } }], 'bool'), then: p[0] }], else: { literal: { null: typeOf('string'), nullable: true } } } }),
     error: (p, x) => ({ cast: { type: typeOf(x.t), input: { cast: { type: typeOf('int'), input: p[0], failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } }, failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } }),
   };
   const named = (x, S) => {
+    if (x.name === 'try_cast') return { cast: { type: typeOf(x.t), input: S(x.a[0]), failureBehavior: 'FAILURE_BEHAVIOR_RETURN_NULL' } };
+    if (x.name.startsWith('dax_')) return call(['dax', x.name], x.a.map(S), x.t, x.nn);
     if (FNS[x.name]) return call(FNS[x.name], x.a.map(S), x.t, x.nn);
     const m = /^(extract|date_trunc|date_diff)_(\w+)$/.exec(x.name);
     let body;
@@ -373,11 +397,21 @@ export function toSubstrait(plan, options = {}) {
     switch (r.k) {
       case 'scan': {
         const schema = tableSchema(r.table);
-        const map = r.cols.map(c => { const i = schema.findIndex(s => s.name === (c.lineage.source ?? c.lineage.name)); if (i < 0) throw new Error(`substrait: ${r.table.name} has no stored column ${c.lineage.source}`); return i; });
-        return { read: { common: { ...emitOf(map), hint: { alias: r.table.name } }, baseSchema: { names: schema.map(s => s.name), struct: { types: schema.map(s => type(s.type)), nullability: REQ } }, namedTable: { names: [tableName(r.table)] } } };
+        const names = [], byName = new Map();
+        for (let i = 0; i < schema.length; i++) {
+          const n = schema[i].name;
+          names.push(n);
+          if (!byName.has(n)) byName.set(n, i);
+        }
+        const map = r.cols.map(c => {
+          const i = byName.get(c.lineage.source ?? c.lineage.name);
+          if (i === undefined) throw new Error(`substrait: ${r.table.name} has no stored column ${c.lineage.source}`);
+          return i;
+        });
+        return { read: { common: { ...emitOf(map), hint: { alias: r.table.name } }, baseSchema: { names, struct: { types: schema.map(s => type(s.type)), nullability: REQ } }, namedTable: { names: [tableName(r.table)] } } };
       }
       case 'values': {
-        const schema = { names: r.cols.map(c => `c${c.id}`), struct: { types: r.cols.map(c => typeOf(c.t, c.nn)), nullability: REQ } };
+        const schema = { names: r.cols.map(c => `c${columnId(c)}`), struct: { types: r.cols.map(c => typeOf(c.t, c.nn)), nullability: REQ } };
         return { read: { baseSchema: schema, virtualTable: { expressions: r.rows.map(row => ({ fields: row.map(v => E(v, [])) })) } } };
       }
       case 'select': { const input = R(r.src); return { filter: { input, condition: E(r.pred, r.src.cols) } }; }
@@ -400,7 +434,10 @@ export function toSubstrait(plan, options = {}) {
         // Of no key and no aggregate: its one row (a count of the rows, of no column).
         if (!r.keys.length && !r.aggs.length) return { aggregate: { common: emitOf([]), input, groupings: [], measures: [{ measure: countRows() }] } };
         const g = r.keys.map(k => E(k.expr, r.src.cols));
-        return { aggregate: { input, groupings: g.length ? [{ expressionReferences: g.map((_, i) => i) }] : [], groupingExpressions: g, measures: r.aggs.map(a => ({ measure: measure(a, r.src.cols) })) } };
+        const groupings = r.sets
+          ? r.sets.map(s => ({ expressionReferences: s }))
+          : (g.length ? [{ expressionReferences: g.map((_, i) => i) }] : []);
+        return { aggregate: { input, groupings, groupingExpressions: g, measures: r.aggs.map(a => ({ measure: measure(a, r.src.cols) })) } };
       }
       case 'join': {
         if (r.kind === 'cross') return { cross: { left: R(r.left), right: R(r.right) } };
@@ -419,11 +456,16 @@ export function toSubstrait(plan, options = {}) {
       case 'window': {
         const n = r.src.cols.length, input = R(r.src);
         const part = r.part.map(p => E(p, r.src.cols));
+        const rowBound = b => (b == null ? { unbounded: {} } : b === 0 ? { currentRow: {} } : b < 0 ? { preceding: { offset: String(-b) } } : { following: { offset: String(b) } });
         return { project: { input, expressions: r.fns.map(f => {
           const sorts = f.order.flatMap(o => sort(o, r.src.cols));
-          const whole = f.fn === 'count' && !sorts.length;
-          return { windowFunction: { functionReference: fn(WINDOWS[f.fn]), partitions: part, sorts, outputType: typeOf('int', true), phase: 'AGGREGATION_PHASE_INITIAL_TO_RESULT', invocation: 'AGGREGATION_INVOCATION_ALL',
-            boundsType: 'BOUNDS_TYPE_RANGE', lowerBound: { unbounded: {} }, upperBound: whole ? { unbounded: {} } : { currentRow: {} } } };
+          const whole = (f.fn === 'count' || f.fn === 'sum') && !sorts.length;
+          const bounds = f.frame?.type === 'rows'
+            ? { boundsType: 'BOUNDS_TYPE_ROWS', lowerBound: rowBound(f.frame.start), upperBound: rowBound(f.frame.end) }
+            : { boundsType: 'BOUNDS_TYPE_RANGE', lowerBound: { unbounded: {} }, upperBound: whole ? { unbounded: {} } : { currentRow: {} } };
+          return { windowFunction: { functionReference: fn(WINDOWS[f.fn]), partitions: part, sorts, ...(f.a?.length ? { arguments: f.a.map(x => ({ value: E(x, r.src.cols) })) } : {}),
+            outputType: f.a?.length ? typeOf(f.col.t, false) : typeOf('int', true), phase: 'AGGREGATION_PHASE_INITIAL_TO_RESULT', invocation: 'AGGREGATION_INVOCATION_ALL',
+            ...bounds } };
         }), common: emitOf(range(0, n + r.fns.length)) } };
       }
       // The right evaluated for each row of the left, reading its row (outer: a row of the left
@@ -436,8 +478,8 @@ export function toSubstrait(plan, options = {}) {
       case 'shared': {
         const d = r.def;
         const at = r.picks.map(c => d.rel.cols.indexOf(c));
-        const input = options.inline ? inlined(d) : { reference: { subtreeOrdinal: D(d) } };
-        return { project: { common: emitOf(range(d.rel.cols.length, at.length)), input, expressions: at.map(i => field(i)) } };
+        if (!options.inline) return { reference: { common: emitOf(at), subtreeOrdinal: D(d) } };
+        return { project: { common: emitOf(range(d.rel.cols.length, at.length)), input: inlined(d), expressions: at.map(i => field(i)) } };
       }
       // GENERATESERIES: generate_series of the steps 0 .. n, each start + its number of steps;
       // the start, end and step beside it (not output). Bounds of the one row of src: a lateral
@@ -473,17 +515,17 @@ export function toSubstrait(plan, options = {}) {
   };
   const countRows = () => ({ functionReference: fn(AGGS.count_star), arguments: [], outputType: typeOf('int', true), phase: 'AGGREGATION_PHASE_INITIAL_TO_RESULT', invocation: 'AGGREGATION_INVOCATION_ALL' });
   // An aggregate. An exact sum or average of floating-point values (passes/exact.js: the same in
-  // any order) is of their values as decimals.
+  // any order) is of their values as decimals; one that only exact sums read is a decimal itself.
   const measure = (a, cols) => {
-    const f = AGGS[a.fn];
+    const f = AGGS[a.fn === 'ordered_sum' ? 'sum' : a.fn];
     if (!f) throw new Error(`substrait: aggregate ${a.fn}`);
     let args = a.fn === 'count_star' ? [] : [E(a.arg, cols)];
     if (a.extra?.exact && (a.fn === 'sum' || a.fn === 'avg') && a.extra.t === 'double') args = [{ cast: { type: type('decimal(38,15)'), input: args[0], failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } }];
     if (a.fn === 'string_agg') args.push(E(a.extra.delim, cols));
-    const m = { functionReference: fn(f), arguments: args.map(value => ({ value })), outputType: typeOf(a.col.t, a.col.nn), phase: 'AGGREGATION_PHASE_INITIAL_TO_RESULT',
+    const m = { functionReference: fn(f), arguments: args.map(value => ({ value })), outputType: a.extra?.keep ? type('decimal(38,15)', a.col.nn) : typeOf(a.col.t, a.col.nn), phase: 'AGGREGATION_PHASE_INITIAL_TO_RESULT',
       invocation: a.fn === 'count_distinct' ? 'AGGREGATION_INVOCATION_DISTINCT' : 'AGGREGATION_INVOCATION_ALL' };
     if (/^(stdev|var)_/.test(a.fn)) m.options = [{ name: 'distribution', preference: [a.fn.endsWith('_s') ? 'SAMPLE' : 'POPULATION'] }];
-    if (a.fn === 'string_agg' && a.extra.order?.length) m.sorts = a.extra.order.map(o => ({ expr: E(o.expr, cols), direction: o.desc ? 'SORT_DIRECTION_DESC_NULLS_LAST' : 'SORT_DIRECTION_ASC_NULLS_FIRST' }));
+    if (a.extra.order?.length) m.sorts = a.extra.order.map(o => ({ expr: E(o.expr, cols), direction: o.desc ? 'SORT_DIRECTION_DESC_NULLS_LAST' : 'SORT_DIRECTION_ASC_NULLS_FIRST' }));
     return m;
   };
   // A window's order term (plan-sql.js term): as SQL orders it. DAX's order of a number (a blank
@@ -491,8 +533,8 @@ export function toSubstrait(plan, options = {}) {
   const sort = (o, cols) => {
     const v = E(o.expr, cols), dir = o.desc ? 'DESC' : 'ASC';
     if (o.mode === 'plain') return [{ expr: v, direction: 'SORT_DIRECTION_ASC_NULLS_FIRST' }];
-    if (o.mode === 'term' && o.blanks !== 'first' && o.blanks !== 'last' && ['int', 'double', 'decimal'].includes(o.t)) {
-      const zero = o.t === 'int' ? I(0) : { cast: { type: typeOf(o.t), input: I(0), failureBehavior: 'FAILURE_BEHAVIOR_THROW_EXCEPTION' } };
+    const zero = o.mode === 'term' && o.blanks !== 'first' && o.blanks !== 'last' && sortZero(o.t);
+    if (zero) {
       return [{ expr: call(OPS.coalesce, [v, zero], o.t, true), direction: `SORT_DIRECTION_${dir}_NULLS_LAST` },
         { expr: call(OPS.isnull, [v], 'bool', true), direction: `SORT_DIRECTION_${o.desc ? 'ASC' : 'DESC'}_NULLS_LAST` }];
     }
@@ -537,7 +579,7 @@ export function toSubstrait(plan, options = {}) {
     ...(lambdas.length ? { namedLambdas: lambdas } : {}),
     ...(context ? { executionBehavior: { variableEvalMode: 'VARIABLE_EVALUATION_MODE_PER_PLAN' } } : {}),
   };
-  return { plan: substrait, dax: [] };
+  return { plan: substrait, dax: [...fns.values()].filter(f => f.urn === urns.get('dax')).map(f => f.name) };
 }
 
 // The columns a scalar reads (its subqueries' too).
@@ -555,17 +597,17 @@ export function literal(v, t) {
   switch (t) {
     case 'int': return { literal: { i64: String(v) } };
     // (Past a double's range: proto3's JSON names it, "Infinity" or "-Infinity"; JSON has no number of it.)
-    case 'double': return { literal: { fp64: Number.isFinite(v) ? v : String(v) } };
+    case 'double': return { literal: { fp64: Object.is(v, -0) ? '-0' : Number.isFinite(v) ? v : String(v) } };   // (-0 as text: JSON writes it 0)
     case 'decimal': return { literal: { decimal: decimalOf(v), nullable: false } };
     case 'bool': return { literal: { boolean: v } };
     case 'date': return { literal: { date: Math.round(Date.parse(`${String(v).slice(0, 10)}T00:00:00Z`) / 86400000) } };
     case 'datetime': {
       const s = String(v);
       if (/^\d{4}-\d\d-\d\d$/.test(s)) return literal(s, 'date');
-      // A date and time, as the plan's datetime is (a date alone at midnight). Its text as
-      // written is kept beside it (a date alone, a time): the value's own form.
-      const at = /^\d{4}-\d\d-\d\d$/.test(s) ? `${s}T00:00:00Z` : `${s.replace(' ', 'T')}Z`;
-      return { literal: { precisionTimestamp: { precision: 6, value: String(Date.parse(at) * 1000) } } };
+      // Parse whole seconds only: Date.parse loses sub-millisecond probe keys.
+      const [at, fraction = ''] = s.split('.');
+      const us = BigInt(Date.parse(`${at.replace(' ', 'T')}Z`)) * 1000n + BigInt(fraction.slice(0, 6).padEnd(6, '0'));
+      return { literal: { precisionTimestamp: { precision: 6, value: String(us) } } };
     }
   }
   return { literal: { string: String(v) } };

@@ -1,7 +1,7 @@
-// Unnesting, top down: the correlated plan (the plan DuckDB is given, its measures fused, its
-// scalars standard) with every apply a join and every correlated EXISTS a count, for an engine
-// that does not unnest (Neumann, "Improving Unnesting of Complex Queries", BTW 2025; the
-// decorrelation of the optimizer's own pass, decorrelate.js, is bottom up and stays as it is).
+// Unnesting, top down: the plan (its measures fused, its scalars standard) with every apply a
+// join and every correlated EXISTS a count: the plan every engine is given (Neumann, "Improving
+// Unnesting of Complex Queries", BTW 2025; the decorrelation of the optimizer's own pass,
+// decorrelate.js, is bottom up and stays as it is).
 //
 //   L ×ᴬ R(F)  =  L ⋈_{F ≡ F'} R'        R' = R with each read of F a column F' of its own rows
 //
@@ -14,9 +14,9 @@
 // An apply inside R (a measure of a row of a row) is pushed into its left and unnested there,
 // its D carrying the columns of every level above: an apply is unnested once, from the top, and
 // no apply is left.
-import * as P from '../plan.js?v=865c03c';
-import { mapKids, mapScalars, subst, refsOf, conjuncts, free } from './decorrelate.js?v=865c03c';
-import { clone } from './clone.js?v=865c03c';
+import * as P from '../plan.js?v=e44b254';
+import { mapKids, mapScalars, subst, refsOf, conjuncts, free } from './decorrelate.js?v=e44b254';
+import { clone } from './clone.js?v=e44b254';
 
 export function unnest(root) {
   const u = new Unnest();
@@ -95,26 +95,27 @@ function toMarks(x, ms) {
   });
 }
 // src ⋈ δ(π_a R) on x ≡ a (or =), under src's columns, for the condition EXISTS(σ a ≡ x ∧ rest
-// (R)) of src's rows: x a column of theirs, a of R's, R and rest reading none of theirs (a
+// (R)) of src's rows: x a column of theirs, or a date or a whole number made of them (the day
+// before a month's last, of DATEADD; repeatable), a of R's, R and rest reading none of theirs (a
 // column of the rows around them, they may). Null when the condition is not of that kind.
 function semi(src, c) {
   if (c.k !== 'exists' || c.rel.k !== 'select') return null;
   const mine = new Set(src.cols), R = c.rel.src, theirs = new Set(R.cols);
   const cs = conjuncts(c.rel.pred);
-  const side = (x, set) => x.k === 'ref' && set.has(x.col);
-  const ofR = x => !existsOf(x).length && refsOf(x).size > 0 && [...refsOf(x)].every(col => theirs.has(col));
+  const of = (x, set) => !existsOf(x).length && refsOf(x).size > 0 && [...refsOf(x)].every(col => set.has(col));
+  const ofSrc = x => of(x, mine) && (x.k === 'ref' || (/^(datetime|date|int)$/.test(x.t) && repeatable(x)));
   for (let i = 0; i < cs.length; i++) {
     const e = cs[i];
     const m = e.k === 'op' && e.op === 'eqs' ? P.key : e.k === 'pop' && (e.op === 'eq' || e.op === 'key') ? (e.op === 'eq' ? P.eq : P.key) : null;
     if (!m) continue;
     const [l, r] = e.a;
-    const [x, a] = side(l, mine) && ofR(r) ? [l, r] : side(r, mine) && ofR(l) ? [r, l] : [null, null];
+    const [x, a] = ofSrc(l) && of(r, theirs) ? [l, r] : ofSrc(r) && of(l, theirs) ? [r, l] : [null, null];
     if (!x) continue;
     const rest = cs.filter((_, k) => k !== i);
     const inner = rest.length ? P.select(R, P.and(rest)) : R;
     if ([...free(inner)].some(col => mine.has(col))) continue;
-    const vals = P.distinct(P.project(marks(inner), [{ name: x.col.name, expr: a, t: x.col.t }]));
-    const j = P.join('inner', src, vals, m(P.ref(x.col), P.ref(vals.cols[0])));
+    const vals = P.distinct(P.project(marks(inner), [{ name: [...refsOf(x)][0].name, expr: a, t: x.k === 'ref' ? x.col.t : x.t }]));
+    const j = P.join('inner', src, vals, m(x, P.ref(vals.cols[0])));
     return P.projectAs(j, src.cols.map(col => ({ col, expr: P.ref(col) })));
   }
   return null;
@@ -370,9 +371,9 @@ class Unnest {
       }
       case 'window': {
         let s = this.push(r.src, ctx);
-        s = this.need(s, this.reads([...r.part, ...r.fns.flatMap(f => f.order.map(o => o.expr))], ctx, s), ctx);
+        s = this.need(s, this.reads([...r.part, ...r.fns.flatMap(f => [...(f.a ?? []), ...f.order.map(o => o.expr)])], ctx, s), ctx);
         const F = ctx.F.filter(f => s.dc.has(f));
-        const fns = r.fns.map(f => ({ ...f, order: f.order.map(o => ({ ...o, expr: this.S(o.expr, s.dc) })) }));
+        const fns = r.fns.map(f => ({ ...f, ...(f.a ? { a: f.a.map(x => this.S(x, s.dc)) } : {}), order: f.order.map(o => ({ ...o, expr: this.S(o.expr, s.dc) })) }));
         const part = [...r.part.map(p => this.S(p, s.dc)), ...F.map(f => P.ref(s.dc.get(f)))];
         return { ...s, rel: { ...r, src: s.rel, part, fns, cols: [...s.rel.cols, ...fns.map(f => f.col)] } };
       }
@@ -387,6 +388,18 @@ class Unnest {
         const out = P.projectAs(u, [...r.cols.map((c, i) => ({ col: c, expr: P.ref(u.cols[i]) })), ...F.map((f, i) => ({ col: P.newCol(f.name, f.t, { lineage: f.lineage }), expr: P.ref(u.cols[r.cols.length + i]) }))]);
         return { rel: out, dc: new Map(F.map((f, i) => [f, out.cols[r.cols.length + i]])), op: new Map(F.map(f => [f, 'key'])) };
       }
+    }
+    // GENERATESERIES whose bounds read the row (GENERATE(…, GENERATESERIES(1, [x]))): its range for
+    // each distinct value of F, in D's rows; the series stays a lateral read of them (one range
+    // for each, not for each row of L).
+    if (r.k === 'series' && !r.src) {
+      const F = ctx.F.filter(f => fr.has(f));
+      const d = this.D(ctx, F);
+      const gen = P.series(this.S(r.start, d.at), this.S(r.end, d.at), this.S(r.step, d.at), r.t, r.cols[0].name);
+      const rel = P.apply(d.rel, gen);
+      const out = P.projectAs(rel, [...r.cols.map((c, i) => ({ col: c, expr: P.ref(gen.cols[i]) })), ...F.map(f => ({ col: P.newCol(f.name, f.t, { lineage: f.lineage }), expr: P.ref(d.at.get(f)) }))]);
+      const n = r.cols.length;
+      return { rel: out, dc: new Map(F.map((f, i) => [f, out.cols[n + i]])), op: new Map(F.map(f => [f, 'key'])) };
     }
     throw new Error(`unnest: ${r.k} reading a row from outside it`);
   }
@@ -435,38 +448,55 @@ function bind(c, F, dc) {
 // join's side has its values and maybe more), both sides of an inner or cross join that each has
 // some (a cross join's values are its sides' crossed; an inner join's, some of them), a
 // definition's rows. A left join with values of F on both sides is a part itself. More values than L's are no harm: each row R' has for a value L has not is dropped by the join
-// to L. [{ rel, map: F -> its column there }].
+// to L. The filters passed are the part's where it has the columns they read: the rows of a measure
+// for each month's last day are those of 37 dates, not of the table's 1,097 (patterns
+// time-datesinperiod-from-month-ends). [{ rel, map: F -> its column there }].
 function domain(L, F) {
-  const walk = (r, map) => {
+  const down = (r, map, conds) => {
     for (;;) {
-      const cols = [...map.values()];
-      const through = (src, m) => (cols.every(c => src.cols.includes(m.get(c) ?? c)) ? { src, m } : null);
+      // The relation below, where it has the columns of F as they are; at: a column's there.
+      const to = (src, at) => ([...map.values()].every(c => src.cols.includes(at(c))) ? { src, at } : null);
+      const same = src => to(src, c => (src.cols.includes(c) ? c : undefined));
       let next = null;
       if (r.k === 'project' || r.k === 'aggregate') {
         const by = new Map((r.k === 'project' ? r.items : r.keys).map(i => [i.col, i.expr]));
-        if (cols.every(c => by.get(c)?.k === 'ref')) next = through(r.src, new Map(cols.map(c => [c, by.get(c).col])));
-      } else if (r.k === 'distinct' || r.k === 'window' || r.k === 'select') next = through(r.src, new Map());
-      else if (r.k === 'join') {
-        next = through(r.left, new Map()) ?? (r.kind === 'left' ? null : through(r.right, new Map()));
+        next = to(r.src, c => (by.get(c)?.k === 'ref' ? by.get(c).col : undefined));
+      } else if (r.k === 'distinct' || r.k === 'window' || r.k === 'select') {
+        next = same(r.src);
+        if (r.k === 'select') conds = [...conds, ...conjuncts(r.pred).filter(repeatable)];
+      } else if (r.k === 'join') {
+        next = same(r.left) ?? (r.kind === 'left' ? null : same(r.right));
         if (!next) {
           const side = rel => new Map([...map].filter(([, c]) => rel.cols.includes(c)));
+          const of = rel => conds.filter(c => [...refsOf(c)].every(x => rel.cols.includes(x)));
           const a = side(r.left), b = side(r.right);
           // A left join's right: its values, and a blank (a left row it has none for).
-          const right = r.kind === 'left' ? walk(r.right, b).map(p => ({ ...p, blank: true })) : null;
+          const right = r.kind === 'left' ? down(r.right, b, of(r.right)).map(p => ({ ...p, blank: true })) : null;
           if (!a.size && right) return right;
           // A left join's values of both sides: its own, not its sides' crossed (a fact's rows to
           // its dimensions: the dimensions' sizes multiplied, 1,097 dates × 16 titles × 47 colors
           // × 4 currencies where the rows have some thousands; a date's values crossed with the
           // fact's others, millions of rows for a range on dates).
-          if (!right && a.size && b.size && a.size + b.size === map.size) return [...walk(r.left, a), ...walk(r.right, b)];
+          if (!right && a.size && b.size && a.size + b.size === map.size) return [...down(r.left, a, of(r.left)), ...down(r.right, b, of(r.right))];
         }
-      } else if (r.k === 'shared') next = through(r.def.rel, new Map(r.cols.map((c, i) => [c, r.picks[i]])));
-      if (!next) return [{ rel: r, map }];
-      map = new Map([...map].map(([f, c]) => [f, next.m.get(c) ?? c]));
-      r = next.src;
+      } else if (r.k === 'shared') next = to(r.def.rel, c => r.picks[r.cols.indexOf(c)]);
+      if (!next) return [{ rel: conds.length ? P.select(r, P.and(conds)) : r, map }];
+      const { src, at } = next;
+      map = new Map([...map].map(([f, c]) => [f, at(c)]));
+      conds = conds.filter(c => [...refsOf(c)].every(x => src.cols.includes(at(x)))).map(c => subst(c, new Map([...refsOf(c)].map(x => [x, at(x)]))));
+      r = src;
     }
   };
-  return walk(L, new Map(F.map(f => [f, f])));
+  return down(L, new Map(F.map(f => [f, f])), []);
+}
+// Whether a condition on a row's columns can be tested on more rows than it was: no subquery, nothing
+// that raises an error or that is another value each time (RAND).
+function repeatable(c) {
+  let ok = refsOf(c).size > 0;
+  walk(c, x => {
+    if (x.k === 'exists' || x.op === 'defined' || (x.op === 'cast' && x.a[0].t === 'string') || (x.op === 'call' && /^(error$|parse_number$|dax_)/.test(x.name))) ok = false;
+  });
+  return ok;
 }
 
 // --- scalars -------------------------------------------------------------------------------
@@ -480,7 +510,7 @@ function scalarsOf1(r) {
     case 'project': return r.items.map(i => i.expr);
     case 'aggregate': return [...r.keys.map(k => k.expr), ...r.aggs.flatMap(aggScalars)].filter(Boolean);
     case 'join': return r.on ? [r.on] : [];
-    case 'window': return [...r.part, ...r.fns.flatMap(f => f.order.map(o => o.expr))];
+    case 'window': return [...r.part, ...r.fns.flatMap(f => [...(f.a ?? []), ...f.order.map(o => o.expr)])];
     case 'values': return r.rows.flat();
     case 'series': return [r.start, r.end, r.step];
   }

@@ -2,21 +2,27 @@
 // (decorrelation's D, sharing's reads of a definition). It is dropped, and what is above it reads
 // its input's columns. Bottom up, each node takes its kids' renames (a column of a dropped
 // projection -> the input's), so a rename holds above the projection only. Kept where it leaves
-// columns out under a distinct (fewer columns would make fewer rows). In the correlated plan, a
-// rename holds too where the row is read from inside: an apply's right (its left's row), an
+// columns out under a distinct (fewer columns would make fewer rows). One whose values are columns
+// and their COALESCE with a constant, under another projection, is written into it. In a plan with an
+// apply, a rename holds too where the row is read from inside: an apply's right (its left's row), an
 // EXISTS in a condition (the row it tests).
+const PASSES_COLUMNS = new Set(['select', 'join', 'apply', 'window']);
+
 export function renames(root) {
   const defMaps = new Map();
   const R = (r, parent, outer = c => c) => {
     const maps = [];
     let rel;
-    const K = (k, i) => { const o = R(k, r, outer); maps[i] = o.map; return o.rel; };
+    // (A filter is no cover: a distinct above it still reads every column below. Nor is a join, an
+    // apply or a window, whose columns are its inputs': one more below is one more in the distinct.)
+    const above = PASSES_COLUMNS.has(r.k) ? parent : r;
+    const K = (k, i) => { const o = R(k, above, outer); maps[i] = o.map; return o.rel; };
     switch (r.k) {
       case 'select': case 'distinct': case 'project': case 'aggregate': case 'window': case 'output': rel = { ...r, src: K(r.src, 0) }; break;
       case 'join': rel = { ...r, left: K(r.left, 0), right: K(r.right, 1) }; break;
       case 'apply': {
         const left = K(r.left, 0), lm = maps[0];
-        const o = R(r.right, r, c => lm?.get(c) ?? outer(c));
+        const o = R(r.right, above, c => lm?.get(c) ?? outer(c));
         maps[1] = o.map;
         rel = { ...r, left, right: o.rel };
         break;
@@ -31,14 +37,21 @@ export function renames(root) {
     switch (rel.k) {
       case 'select': rel.pred = S(rel.pred); rel.cols = rel.src.cols; break;
       case 'distinct': rel.cols = rel.src.cols; break;
-      case 'project': rel.items = rel.items.map(i => ({ ...i, expr: S(i.expr) })); break;
+      case 'project':
+        rel.items = rel.items.map(i => ({ ...i, expr: S(i.expr) }));
+        if (rel.src.k === 'project' && rel.src.items.every(i => light(i.expr))) {
+          const below = new Map(rel.src.items.map(i => [i.col, i.expr]));
+          rel.items = rel.items.map(i => ({ ...i, expr: put(i.expr, below) }));
+          rel.src = rel.src.src;
+        }
+        break;
       case 'aggregate':
         rel.keys = rel.keys.map(k => ({ ...k, expr: S(k.expr) }));
         rel.aggs = rel.aggs.map(a => ({ ...a, arg: a.arg && S(a.arg), extra: a.extra && { ...a.extra, ...(a.extra.delim ? { delim: S(a.extra.delim) } : {}), ...(a.extra.k ? { k: S(a.extra.k) } : {}), ...(a.extra.order ? { order: a.extra.order.map(o => ({ ...o, expr: S(o.expr) })) } : {}) } }));
         break;
       case 'window':
         rel.part = rel.part.map(S);
-        rel.fns = rel.fns.map(f => ({ ...f, order: f.order.map(o => ({ ...o, expr: S(o.expr) })) }));
+        rel.fns = rel.fns.map(f => ({ ...f, ...(f.a ? { a: f.a.map(S) } : {}), order: f.order.map(o => ({ ...o, expr: S(o.expr) })) }));
         rel.cols = [...rel.src.cols, ...rel.fns.map(f => f.col)];
         break;
       case 'join': rel.on = rel.on && S(rel.on); rel.cols = [...rel.left.cols, ...rel.right.cols]; break;
@@ -73,6 +86,21 @@ export function renames(root) {
 function visible(map, r) {
   const cols = new Set(r.cols);
   return new Map([...map].filter(([, b]) => cols.has(b)));
+}
+
+// A column, or its COALESCE with a constant: written where it is read, as many times as it is, no
+// more work than once below.
+const light = x => x.k === 'ref' || (x.k === 'pop' && x.op === 'coalesce' && x.a.length === 2 && x.a[0].k === 'ref' && x.a[1].k === 'lit' && x.a[1].v != null);
+// x with the columns of `below` as their values. NULLIF(COALESCE(c, v), v) is NULLIF(c, v): a count's
+// 0 over no rows, a blank.
+function put(x, below) {
+  if (!x || typeof x !== 'object') return x;
+  if (x.k === 'ref') return below.get(x.col) ?? x;
+  if (x.k === 'case') return { ...x, w: x.w.map(([c, v]) => [put(c, below), put(v, below)]), e: put(x.e, below) };
+  if (!Array.isArray(x.a)) return x;
+  const a = x.a.map(y => put(y, below)), [c, v] = a;
+  if (x.op === 'nullif' && c.op === 'coalesce' && light(c) && v.k === 'lit' && c.a[1].v === v.v && c.a[1].t === v.t) return { ...x, a: [c.a[0], v] };
+  return { ...x, a };
 }
 
 // x with its columns renamed; an EXISTS' relation renamed (rel) under the row around it.

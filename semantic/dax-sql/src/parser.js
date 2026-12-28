@@ -16,8 +16,11 @@
 //   { kind:'measure'|'column', table, name, e } | { kind:'var'|'table', name, e }
 // and a table WITH VISUAL SHAPE (a visual calculation's) also has
 //   shape: { axes: [{ name, groups: [{ cols, total }], order: [{ col, desc }] }], densify }
-import { lex } from './lexer.js?v=865c03c';
-import { syntax, unsupported } from './errors.js?v=865c03c';
+import { lex } from './lexer.js?v=e44b254';
+// A FUNCTION parameter's type, subtype and mode words.
+const PARAM_WORDS = new Set(['ANYVAL', 'SCALAR', 'TABLE', 'ANYREF', 'VARIANT', 'INT64', 'DECIMAL', 'DOUBLE', 'STRING', 'DATETIME',
+  'BOOLEAN', 'NUMERIC', 'COLUMNREF', 'TABLEREF', 'MEASUREREF', 'CALENDARREF', 'VAL', 'EXPR']);
+import { syntax, unsupported } from './errors.js?v=e44b254';
 
 // Words that cannot be a bare name. (ASC and DESC can: they are arguments of TOPN, RANKX.)
 const KEYWORDS = new Set(['VAR', 'RETURN', 'EVALUATE', 'DEFINE', 'MEASURE', 'ORDER', 'BY', 'IN', 'NOT', 'START']);
@@ -36,11 +39,17 @@ export function parseQuery(src) {
   return q;
 }
 
+// Words DAX reserves: unquoted, no name ('item' quoted is a table; Power BI: "The syntax for
+// 'item' is incorrect").
+const RESERVED = new Set(['ITEM', 'TOP']);
+
 class Parser {
   constructor(src) {
     this.src = src;
     this.toks = lex(src);
     this.i = 0;
+    const bad = this.toks.findIndex(t => t.t === 'id' && !t.q && RESERVED.has(t.v.toUpperCase()));
+    if (bad >= 0) { this.i = bad; throw this.err(`The syntax for '${this.toks[bad].v}' is incorrect`); }
   }
   get tok() { return this.toks[this.i]; }
   pos() { return this.tok?.at ?? this.src.length; }
@@ -78,8 +87,35 @@ class Parser {
           const d = { kind, name: name.v, e: this.expr(), pos };
           if (kind === 'table' && this.isKw('WITH')) d.shape = this.visualShape();
           defines.push(d);
-        } else if (this.isKw('FUNCTION')) throw unsupported('DEFINE FUNCTION (a user-defined function)');
-        else break;
+        } else if (this.eat('FUNCTION')) {
+          const identifier = () => {
+            if (this.tok?.t !== 'id') throw this.err('expected an identifier');
+            return this.toks[this.i++].v;
+          };
+          const name = identifier(), params = [];
+          this.need('='); this.need('(');
+          if (!this.eat(')')) {
+            do {
+              // name [: [type] [subtype] [VAL|EXPR]]: `m : EXPR`, `n : SCALAR INT64 VAL`, `t : TABLE`.
+              const param = identifier();
+              let type = 'ANYVAL', mode = 'VAL';
+              if (this.eat(':')) {
+                const words = [];
+                while (this.tok?.t === 'id' && !this.tok.q && PARAM_WORDS.has(this.tok.v.toUpperCase())) words.push(this.toks[this.i++].v.toUpperCase());
+                if (!words.length) throw unsupported(`FUNCTION parameter type ${this.tok?.v ?? ''}`.trim());
+                for (const w of words) {
+                  if (w === 'VAL' || w === 'EXPR') mode = w;
+                  else if (w !== 'SCALAR' || type === 'ANYVAL') type = w;
+                }
+              }
+              if (params.some(p => p.name.toUpperCase() === param.toUpperCase())) throw this.err(`duplicate parameter ${param}`);
+              params.push({ name: param, type, mode });
+            } while (this.eat(','));
+            this.need(')');
+          }
+          this.need('=>');
+          defines.push({ kind: 'function', name, params, e: this.expr(), pos });
+        } else break;
       }
     }
     while (this.eat('EVALUATE')) {
@@ -175,13 +211,16 @@ class Parser {
     if (this.isKw('NOT')) { this.i++; return { k: 'not', e: this.not(), pos }; }
     return this.cmp();
   }
+  // Comparisons and IN, read left to right: 1 < 2 = TRUE() is (1 < 2) = TRUE().
   cmp() {
-    const l = this.cat();
-    const op = ['==', '=', '<>', '<=', '>=', '<', '>'].find(o => this.isOp(o));
-    const pos = this.pos();
-    if (op) { this.i++; return { k: 'bin', op, l, r: this.cat(), pos }; }
-    if (this.eat('IN')) return { k: 'in', e: l, set: this.cat(), pos };
-    return l;
+    let l = this.cat();
+    for (;;) {
+      const op = ['==', '=', '<>', '<=', '>=', '<', '>'].find(o => this.isOp(o));
+      const pos = this.pos();
+      if (op) { this.i++; l = { k: 'bin', op, l, r: this.cat(), pos }; }
+      else if (this.eat('IN')) l = { k: 'in', e: l, set: this.cat(), pos };
+      else return l;
+    }
   }
   cat() { return this.chain(() => this.add(), ['&']); }
   add() { return this.chain(() => this.mul(), ['+', '-']); }
@@ -264,6 +303,9 @@ class Parser {
       // ORDERBY's order: ASC or DESC, then BLANKS FIRST, BLANKS LAST or BLANKS DEFAULT.
       if (!t.q && (up === 'ASC' || up === 'DESC' || up === 'BLANKS')) {
         const blanks = up === 'BLANKS' ? t : this.tok?.t === 'id' && !this.tok.q && this.tok.v.toUpperCase() === 'BLANKS' ? this.tok : null;
+        // BLANKS alone is a name: DATEADD's truncation (BLANKS or ANCHORED).
+        const order = w => w?.t === 'id' && !w.q && ['FIRST', 'LAST', 'DEFAULT'].includes(w.v.toUpperCase());
+        if (blanks === t && !order(this.tok)) return { k: 'name', name: t.v, pos };
         if (blanks) {
           if (blanks !== t) this.i++;
           const w = this.tok;
@@ -273,6 +315,9 @@ class Parser {
         }
       }
       if (!t.q && KEYWORDS.has(up)) { this.i--; throw this.err(`unexpected ${t.v}`); }
+      // A visual calculation's axes, more than one: ROWS COLUMNS (the first along the second).
+      const axis = w => w?.t === 'id' && !w.q && (w.v.toUpperCase() === 'ROWS' || w.v.toUpperCase() === 'COLUMNS');
+      if (axis(t) && axis(this.tok)) { const w = this.tok; this.i++; return { k: 'name', name: `${t.v} ${w.v}`, axes: [t.v, w.v], pos }; }
       return { k: 'name', name: t.v, pos };
     }
     this.i--;

@@ -8,7 +8,7 @@
 //   combineValues   COMBINEVALUES: the values as text, joined by the separator
 //   replaceNth      SUBSTITUTE with an instance number: the n-th occurrence replaced
 //   parseDatetime   text as a date and time: ISO, or en-US (3/5/2024, March 5, 2024)
-//   codePoint       UNICODE of a printable ASCII character
+//   codePoint       UNICODE of a character from U+0020 to U+2FFF
 //   formatNumber    FORMAT of a number by a pattern (format.js's: sections, digits, separators)
 //   formatDate      FORMAT of a date by a pattern (format.js's tokens)
 //
@@ -16,6 +16,8 @@
 // scalars read it), so a definition is as long as it reads. A number is never cast to text but
 // a whole number (engines write a double each in its own way: 3.0, 3, 3E0): the 15 digits are a
 // whole number, the point put where the exponent says.
+
+import { generalDateOf, dateFormat } from '../format.js?v=e44b254';
 
 const lit = (v, t) => ({ k: 'lit', v, t, nn: v !== null });
 const pop = (op, a, t, nn = false, extra = {}) => ({ k: 'pop', op, a, t, nn, ...extra });
@@ -50,7 +52,10 @@ export function definitions(bind) {
     const e0 = bind(cast(call('floor', [call('log10', [caseOf([[eq(a, D(0)), D(1)]], a, 'double')], 'double')], 'double'), 'int'), 'e0');
     // |v|'s 15 digits as a whole number, and the exponent after rounding (999.99999999999999 is
     // 1000): 10^14 <= M < 10^15.
-    const m0 = bind(cast(call('round', [pop('mul', [a, call('power', [D(10), sub(I(14), e0)], 'double')], 'double'), I(0)], 'double'), 'int'), 'm0');
+    // (10^k in two factors past 10^300: of a subnormal, 1E-320, 10^k is past a double's range.)
+    const k14 = sub(I(14), e0), h = call('least', [k14, I(300)], 'int');
+    const scaled = pop('mul', [pop('mul', [a, call('power', [D(10), sub(k14, h)], 'double')], 'double'), call('power', [D(10), h], 'double')], 'double');
+    const m0 = bind(cast(call('round', [scaled, I(0)], 'double'), 'int'), 'm0');
     const carry = bind(ge(m0, I(1e15)), 'carry');
     const M = bind(caseOf([[carry, I(1e14)]], m0, 'int'), 'm');
     const ex = bind(add(e0, caseOf([[carry, I(1)]], I(0), 'int')), 'ex');
@@ -59,8 +64,8 @@ export function definitions(bind) {
     const zeros = caseOf(Array.from({ length: 14 }, (_, i) => [eq(call('mod', [M, I(10 ** (14 - i))], 'int'), I(0)), I(14 - i)]), I(0), 'int');
     const k = bind(sub(I(15), zeros), 'k');
     const s = bind(left(digits, k), 's');
-    const Z = n => left(S('00000000000000000000'), n);
-    // -4 <= ex < 15: the point where the exponent puts it.
+    const Z = n => left(S('0'.repeat(40)), n);
+    // ex < 15: the point where the exponent puts it (Power BI: 1E-10 & "" is 0.0000000001).
     const whole = caseOf([[gt(k, add(ex, I(1))), left(s, add(ex, I(1)))]], cat(s, Z(sub(add(ex, I(1)), k))), 'string');
     const frac = caseOf([[gt(k, add(ex, I(1))), cat(S('.'), from(s, add(ex, I(2))))]], S(''), 'string');
     const plain = caseOf([[ge(ex, I(0)), cat(whole, frac)]], cat(S('0.'), Z(sub(I(-1), ex)), s), 'string');
@@ -70,8 +75,12 @@ export function definitions(bind) {
     const sign = caseOf([[lt(cast(v, 'double'), D(0)), S('-')]], S(''), 'string');
     return caseOf([
       [cond('isnull', [v]), lit(null, 'string')],
-      [eq(a, D(0)), S('0')],
-      [or(lt(ex, I(-4)), ge(ex, I(15))), cat(sign, sci)],
+      // Zero: a negative one -0 (Power BI: -0.0 & "", (0 * -1.5) & "", adv-ty-negative-zero-text-probe),
+      // known by the sign every engine writes it with.
+      [eq(a, D(0)), caseOf([[eq(left(cast(cast(v, 'double'), 'string'), I(1)), S('-')), S('-0')]], S('0'), 'string')],
+      // Below 1, with an exponent where its zeros after the point and its digits are past 15
+      // (0.040531914893617, but 4.02808988764045E-02: Power BI's).
+      [or(and(lt(ex, I(0)), gt(sub(k, ex), I(16))), ge(ex, I(15))), cat(sign, sci)],
     ], cat(sign, plain), 'string');
   }
 
@@ -85,8 +94,8 @@ export function definitions(bind) {
     const time = cat(str(h12), S(':'), two(mi), S(':'), two(se), caseOf([[lt(h, I(12)), S(' AM')]], S(' PM'), 'string'));
     return caseOf([
       [cond('isnull', [v]), lit(null, 'string')],
-      [and(eq(h, I(0)), eq(mi, I(0)), eq(se, I(0))), date],
       [and(eq(y, I(1899)), eq(mo, I(12)), eq(d, I(30))), time],
+      [and(eq(h, I(0)), eq(mi, I(0)), eq(se, I(0))), date],
     ], cat(date, S(' '), time), 'string');
   }
 
@@ -96,17 +105,28 @@ export function definitions(bind) {
   function coalesce(t) { return pop('coalesce', [t, S('')], 'string', true); }
 
   // SUBSTITUTE(text, old, new, n): the n-th occurrence's position by each one's after the one
-  // before (n a constant: that many; else up to 10, the n-th of them).
+  // before (n a constant: that many; else up to 10, the n-th of them). Each occurrence is looked
+  // for from the character after the one before's start, so they overlap (Power BI:
+  // SUBSTITUTE("aaaa", "aa", "b", 2) is "aba").
   function replaceNth(x0, old0, neu, n) {
     const x = bind(x0, 'x'), old = bind(old0, 'old'), lo = bind(len(old), 'lo');
     const k = n.k === 'lit' && Number.isInteger(n.v) ? n.v : null;
+    // A far occurrence of constant texts: one regular expression (k - 1 occurrences skipped,
+    // the k-th replaced), not a chain of k positions; only for an old text two occurrences of
+    // which cannot overlap (no end of it is also its start), where the counts are the same.
+    const o0 = old0.k === 'lit' && typeof old0.v === 'string' ? old0.v : '';
+    const overlaps = Array.from({ length: o0.length }, (_, j) => j).some(j => j > 0 && o0.slice(j) === o0.slice(0, o0.length - j));
+    if (k > 10 && k <= 1000 && o0 && !overlaps && neu.k === 'lit' && typeof neu.v === 'string' && !/[\\$]/.test(neu.v)) {
+      const o = old0.v.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&');
+      return call('regexp_replace', [x0, S(`^((?:[\\s\\S]*?${o}){${k - 1}}[\\s\\S]*?)${o}`), S(`\\1${neu.v}`)], 'string');
+    }
     const count = k ?? 10;
     const at = [];
     for (let i = 0; i < Math.max(count, 0); i++) {
       if (!i) { at.push(bind(pos(x, old), 'p')); continue; }
       const prev = at[i - 1];
-      const q = bind(caseOf([[eq(prev, I(0)), I(0)]], pos(from(x, add(prev, lo)), old), 'int'), 'q');
-      at.push(bind(caseOf([[eq(q, I(0)), I(0)]], add(sub(add(prev, lo), I(1)), q), 'int'), 'p'));
+      const q = bind(caseOf([[eq(prev, I(0)), I(0)]], pos(from(x, add(prev, I(1))), old), 'int'), 'q');
+      at.push(bind(caseOf([[eq(q, I(0)), I(0)]], add(prev, q), 'int'), 'p'));
     }
     const p = k != null ? (k >= 1 ? at[k - 1] : null) : bind(caseOf(at.map((v, i) => [eq(n, I(i + 1)), v]), I(0), 'int'), 'p');
     if (!p) return lit(null, 'string');   // an instance below 1: DAX's error (a plan raises none)
@@ -122,21 +142,62 @@ export function definitions(bind) {
     const s2 = bind(caseOf([[gt(s1, I(0)), pos(from(t, add(s1, I(1))), S('/'))]], I(0), 'int'), 's2');
     const rest = bind(from(t, add(add(s1, s2), I(1))), 'rest');
     const sp = bind(pos(rest, S(' ')), 'sp');
-    const year = caseOf([[gt(sp, I(0)), left(rest, sub(sp, I(1)))]], rest, 'string');
-    const slash = cat(year, S('-'), twoText(left(t, sub(s1, I(1)))), S('-'), twoText(mid(t, add(s1, I(1)), sub(s2, I(1)))));
+    const year = bind(caseOf([[gt(sp, I(0)), left(rest, sub(sp, I(1)))]], rest, 'string'), 'yr');
+    // A year of two digits in this century (Power BI: DATEVALUE("3/5/24") is 2024-03-05).
+    const year4 = caseOf([[eq(len(year), I(2)), cat(S('20'), year)]], year, 'string');
+    const slash = cat(year4, S('-'), twoText(left(t, sub(s1, I(1)))), S('-'), twoText(mid(t, add(s1, I(1)), sub(s2, I(1)))));
+    // YYYY/M/D: the year first (Power BI: DATEVALUE("2024/03/05") is 2024-03-05).
+    const yearFirst = cat(left(t, I(4)), S('-'), twoText(mid(t, add(s1, I(1)), sub(s2, I(1)))), S('-'), twoText(year));
     // Month D, YYYY.
     const w = bind(pos(t, S(' ')), 'w');
     const word = bind(call('lower', [left(t, sub(w, I(1)))], 'string'), 'word');
-    const month = bind(caseOf(MONTHS.map((m, i) => [or(eq(word, S(m)), eq(word, S(m.slice(0, 3)))), S(String(i + 1).padStart(2, '0'))]), lit(null, 'string'), 'string'), 'mon');
+    // A month's word (of lower case), its name or its first three letters: its place in one list
+    // of them, |january|jan|february|...| (24 comparisons of text, each folding the word as DAX
+    // compares text, were 3x the time of edges adv-ty-code-text-to-number once three words were).
+    const NAMES = MONTHS.flatMap(m => [m, m.slice(0, 3)]), LIST = `|${NAMES.join('|')}|`;
+    const at = NAMES.map(n => LIST.indexOf(`|${n}|`) + 1);
+    const monthOf = v => {
+      const p = bind(pos(S(LIST), cat(S('|'), v, S('|'))), 'mpos');
+      return caseOf([[gt(pos(v, S('|')), I(0)), lit(null, 'string')], ...MONTHS.map((m, i) => [or(eq(p, I(at[2 * i])), eq(p, I(at[2 * i + 1]))), S(String(i + 1).padStart(2, '0'))])], lit(null, 'string'), 'string');
+    };
+    const month = bind(monthOf(word), 'mon');
     const after = bind(from(t, add(w, I(1))), 'after');
     const c = bind(pos(after, S(',')), 'c');
     const named = cat(call('trim', [from(after, add(c, I(1)))], 'string'), S('-'), month, S('-'), twoText(left(after, sub(c, I(1)))));
-    const iso = caseOf([[and(gt(s1, I(0)), gt(s2, I(0))), slash], [and(gt(w, I(0)), gt(c, I(0)), cond('notnull', [month])), named]], t, 'string');
+    // Month D YYYY, without the comma (Power BI: DATEVALUE("March 5 2024") is 2024-03-05).
+    const sp2 = bind(pos(after, S(' ')), 'sp2');
+    const bare = cat(call('trim', [from(after, add(sp2, I(1)))], 'string'), S('-'), month, S('-'), twoText(left(after, sub(sp2, I(1)))));
+    // Month YYYY: its first day (Power BI: DATEVALUE("March 2024") is 2024-03-01).
+    const monthYear = cat(after, S('-'), month, S('-01'));
+    // D Month YYYY (Power BI: DATEVALUE("1 March 2024") is 2024-03-01).
+    // (Each month's word bound once: monthOf compares it 24 times, an unbound one written out at
+    // each: edges adv-ty-code-text-to-number's SQL 24 KB to 64 KB, 3x its time.)
+    const month2 = bind(monthOf(bind(call('lower', [left(after, sub(sp2, I(1)))], 'string'), 'word2')), 'mon2');
+    const dayFirst = cat(call('trim', [from(after, add(sp2, I(1)))], 'string'), S('-'), month2, S('-'), twoText(left(t, sub(w, I(1)))));
+    // D-Mon-YYYY (Power BI: DATEVALUE("29-Feb-2024") is 2024-02-29).
+    const dashed = eq(call('regexp_replace', [t, S('^[0-9]{1,2}-[A-Za-z]+-[0-9]{4}$'), S('')], 'string'), S(''));
+    const d1 = bind(pos(t, S('-')), 'd1');
+    const rest2 = bind(from(t, add(d1, I(1))), 'rest2');
+    const d2 = bind(pos(rest2, S('-')), 'd2');
+    const dashedDate = cat(from(rest2, add(d2, I(1))), S('-'), monthOf(bind(call('lower', [left(rest2, sub(d2, I(1)))], 'string'), 'word3')), S('-'), twoText(left(t, sub(d1, I(1)))));
+    const digits = v => eq(call('regexp_replace', [v, S('^[0-9]{1,2}$'), S('')], 'string'), S(''));
+    const year4only = eq(call('regexp_replace', [after, S('^[0-9]{4}$'), S('')], 'string'), S(''));
+    // A time alone: the day of no date, 1899-12-30 (Power BI: DATEVALUE("12:30")).
+    const time = eq(call('regexp_replace', [t, S('^[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?$'), S('')], 'string'), S(''));
+    // D.M.Y: no date (Power BI: DATEVALUE("05.03.2024") is an error), which an engine's parser may read.
+    const dotted = eq(call('regexp_replace', [t, S('^[0-9]{1,2}[.][0-9]{1,2}[.][0-9]{2,4}$'), S('')], 'string'), S(''));
+    const iso = caseOf([[dotted, lit(null, 'string')], [and(eq(s1, I(5)), gt(s2, I(0))), yearFirst], [and(gt(s1, I(0)), gt(s2, I(0))), slash], [and(gt(w, I(0)), gt(c, I(0)), cond('notnull', [month])), named],
+      [and(gt(w, I(0)), eq(c, I(0)), gt(sp2, I(0)), cond('notnull', [month])), bare], [time, S('1899-12-30')],
+      [and(gt(w, I(0)), eq(c, I(0)), eq(sp2, I(0)), cond('notnull', [month]), year4only), monthYear],
+      [and(gt(w, I(0)), gt(sp2, I(0)), digits(left(t, sub(w, I(1)))), cond('notnull', [month2])), dayFirst],
+      [dashed, dashedDate]], t, 'string');
     return cast(iso, 'datetime');
   }
 
-  // UNICODE: a printable ASCII character's code, by its place among them (none else: blank).
-  const ASCII = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
+  // UNICODE: a character's code, by its place in the characters U+0020 to U+2FFF in order (Latin,
+  // Greek, Cyrillic, … and the punctuation, currency and other symbols: €), each one character of
+  // the engine's text; past them (CJK, emoji), a blank.
+  const ASCII = Array.from({ length: 0x3000 - 32 }, (_, i) => String.fromCharCode(32 + i)).join('');
   function codePoint(x) {
     const p = bind(pos(S(ASCII), left(x, I(1))), 'cp');
     return caseOf([[eq(p, I(0)), lit(null, 'int')]], add(p, I(31)), 'int');
@@ -189,7 +250,8 @@ export function definitions(bind) {
   function rounded(sec, a, t) {
     const m = bind(scaled(sec, a), 'fs'), n = sec.nFrac;
     // A whole number: its digits, n zeros after the point.
-    if (isWhole(sec, t)) return { int: str(m), frac: S('0'.repeat(n)), zero: eq(m, I(0)) };
+    // (A percent's is a double, 100 times the whole number: written as the whole number it is.)
+    if (isWhole(sec, t)) return { int: str(sec.pct ? cast(m, 'int') : m), frac: S('0'.repeat(n)), zero: eq(m, I(0)) };
     const { M, ex } = digits15(m);
     if (!sec.sci) {
       const k = bind(add(sub(ex, I(14)), I(n)), 'fk');
@@ -206,20 +268,21 @@ export function definitions(bind) {
     const r = bind(caseOf([[over, scaleBy(M, add(sub(sub(ex, I(14)), e), I(n)))]], r0, 'int'), 'fr');
     return { ...places(r, n), e, zero: eq(m, D(0)) };
   }
-  // A whole number's digits with a comma between each three from the right (30 at most).
-  function thousands(d0) {
+  // A whole number's digits with a comma (or the culture's group, g) between each three from the
+  // right (30 at most).
+  function thousands(d0, g = ',') {
     const d = bind(d0, 'fd'), l = bind(len(d), 'fdl');
     const first = bind(add(call('mod', [sub(l, I(1)), I(3)], 'int'), I(1)), 'fd1');
-    const groups = Array.from({ length: 9 }, (_, g) => caseOf([[gt(l, add(first, I(3 * g))), cat(S(','), mid(d, add(add(first, I(3 * g)), I(1)), I(3)))]], S(''), 'string'));
+    const groups = Array.from({ length: 9 }, (_, k) => caseOf([[gt(l, add(first, I(3 * k))), cat(S(g), mid(d, add(add(first, I(3 * k)), I(1)), I(3)))]], S(''), 'string'));
     return cat(left(d, first), ...groups);
   }
-  // A section's text of a >= 0.
-  function section(sec, a, t) {
+  // A section's text of a >= 0; a culture's separators (cul), or en-US's.
+  function section(sec, a, t, cul) {
     if (!hasDigits(sec)) return cat(S(''), ...sec.tokens.filter(x => x.t === 'lit').map(x => S(x.v)));
     const n = sec.nFrac, { int, frac, e } = rounded(sec, a, t);
     let d = bind(caseOf([[eq(int, S('0')), S('')]], int, 'string'), 'fi');   // "#.##" shows 0.5 as .5
     if (sec.nZeroInt) d = bind(cat(left(S('0'.repeat(sec.nZeroInt)), sub(I(sec.nZeroInt), len(d))), d), 'fi0');
-    if (sec.thousands && !sec.interleaved) d = bind(thousands(d), 'fi1');
+    if (sec.thousands && !sec.interleaved) d = bind(thousands(d, cul?.group), 'fi1');
     let fr = frac;
     // The fraction's optional digits (#): its zeros at the end, as many as there are of them, gone.
     if (n > sec.nZeroFrac) {
@@ -238,7 +301,7 @@ export function definitions(bind) {
         parts.push(j === sec.nInt - 1 ? left(d, sub(l, I(j))) : caseOf([[gt(l, I(j)), mid(d, sub(l, I(j)), I(1))]], S(''), 'string'));
         intDone = true;
       } else if (x.t === 'int') int0();
-      else if (x.t === 'point') { int0(); parts.push(S('.')); }
+      else if (x.t === 'point') { int0(); parts.push(S(cul?.decimal ?? '.')); }
       else if (x.t === 'frac') { if (!fracDone) parts.push(fr); fracDone = true; }
       else if (x.t === 'exp') {
         int0();
@@ -251,9 +314,13 @@ export function definitions(bind) {
     }
     return cat(S(''), ...parts);
   }
-  // FORMAT(number, pattern): spec from format.js's numberFormat; t the value's type.
-  function formatNumber(x, spec, t) {
-    if (spec.general) return pop('coalesce', [t === 'int' ? str(x) : t === 'bool' ? caseOf([[x, S('True')]], S('False'), 'string') : generalNumber(x), S('')], 'string', true);
+  // FORMAT(number, pattern): spec from format.js's numberFormat; t the value's type; in a culture
+  // (cul: its separators), or en-US.
+  function formatNumber(x, spec, t, cul = null) {
+    if (spec.general) {
+      const g = pop('coalesce', [t === 'int' ? str(x) : t === 'bool' ? caseOf([[x, S('True')]], S('False'), 'string') : generalNumber(x), S('')], 'string', true);
+      return cul && cul.decimal !== '.' && t !== 'bool' ? call('replace', [g, S('.'), S(cul.decimal)], 'string', true) : g;
+    }
     if (t === 'bool') { x = caseOf([[x, I(1)]], I(0), 'int'); t = 'int'; }
     const vt = t === 'int' ? 'int' : 'double';
     const v = bind(cast(x, vt), 'fv');
@@ -262,17 +329,22 @@ export function definitions(bind) {
     const zeroOf = vt === 'int' ? I(0) : D(0);
     // Zero takes the third section (the first when there is none); a negative value the second,
     // or the first with a minus sign, and the zero one when it rounds to zero.
-    const z = section(zero ?? pos, zeroOf, vt);
+    const z = section(zero ?? pos, zeroOf, vt, cul);
     const negSec = neg ?? pos, minus = bind(pop('neg', [v], vt), 'fneg');
     const negZero = !hasDigits(negSec) ? lit(false, 'bool') : negSec.sci ? eq(minus, zeroOf) : rounded(negSec, minus, vt).zero;
-    const negText = caseOf([[negZero, z]], neg ? section(negSec, minus, vt) : cat(S('-'), section(negSec, minus, vt)), 'string');
-    return caseOf([[cond('isnull', [v]), S('')], [gt(v, zeroOf), section(pos, v, vt)], [eq(v, zeroOf), z]], negText, 'string');
+    const negText = caseOf([[negZero, z]], neg ? section(negSec, minus, vt, cul) : cat(S('-'), section(negSec, minus, vt, cul)), 'string');
+    // A positive value that rounds to zero takes the zero section too, where there is one
+    // (FORMAT(0.004, "0.00;(0.00);z") is z: adv-ty-format-sections).
+    const posZero = !zero || !hasDigits(pos) ? lit(false, 'bool') : pos.sci ? eq(v, zeroOf) : rounded(pos, v, vt).zero;
+    const posText = zero ? caseOf([[posZero, z]], section(pos, v, vt, cul), 'string') : section(pos, v, vt, cul);
+    return caseOf([[cond('isnull', [v]), S('')], [gt(v, zeroOf), posText], [eq(v, zeroOf), z]], negText, 'string');
   }
 
   // --- FORMAT of a date ---
   const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const MONTH_NAMES = MONTHS.map(m => m[0].toUpperCase() + m.slice(1));
-  function formatDate(x, tokens) {
+  // In a culture (cul): its General Date, its short and long dates' patterns, its names (Intl's).
+  function formatDate(x, tokens, cul = null) {
     const v = bind(cast(x, 'datetime'), 'fdt');
     const memo = new Map();
     const P_ = name => { if (!memo.has(name)) memo.set(name, bind(name === 'dow' ? call('extract_dow', [v], 'int') : part(name, v), `f${name}`)); return memo.get(name); };
@@ -282,7 +354,21 @@ export function definitions(bind) {
     const ampm = () => caseOf([[lt(P_('hour'), I(12)), S('AM')]], S('PM'), 'string');
     const year4 = () => { const y = bind(str(P_('year')), 'fy4'); return cat(left(S('000'), sub(I(4), len(y))), y); };
     const doy = () => add(call('date_diff_day', [call('date_trunc_year', [v], 'date'), v], 'int'), I(1));
+    const intl = (t, labels) => caseOf(labels.map((l, i) => [eq(P_(t[0] === 'd' ? 'dow' : 'month'), I(t[0] === 'd' ? i : i + 1)), S(l)]), lit(null, 'string'), 'string');
+    const names = t => {
+      const day = t[0] === 'd', fmt = new Intl.DateTimeFormat(cul.name, { [day ? 'weekday' : 'month']: t.length === 4 ? 'long' : 'short', timeZone: 'UTC' });
+      return intl(t, Array.from({ length: day ? 7 : 12 }, (_, i) => fmt.format(new Date(Date.UTC(2023, day ? 0 : i, day ? i + 1 : 1)))));
+    };
+    const pieces = ts => cat(S(''), ...ts.map(x => (x.t === 'lit' ? S(x.v) : piece(x.t))));
     const piece = t => {
+      if (cul && t === 'c') {
+        // The culture's General Date: its short date, with its long time when it is not midnight; on day zero the time alone.
+        const g = generalDateOf(cul), date = pieces(g.date), time = pieces(g.time);
+        return caseOf([[and(eq(P_('year'), I(1899)), eq(P_('month'), I(12)), eq(P_('day'), I(30))), time],
+          [and(eq(P_('hour'), I(0)), eq(P_('minute'), I(0)), eq(P_('second'), I(0))), date]], cat(date, S(' '), time), 'string');
+      }
+      if (cul && (t === 'ddddd' || t === 'dddddd')) return pieces(dateFormat(cul.dates[t === 'ddddd' ? 'short date' : 'long date']));
+      if (cul?.names === 'intl' && ['ddd', 'dddd', 'mmm', 'mmmm'].includes(t)) return names(t);
       switch (t) {
         case 'd': return str(P_('day'));
         case 'dd': return two(P_('day'));
@@ -317,7 +403,7 @@ export function definitions(bind) {
       }
       throw new Error(`FORMAT: date token ${t}`);
     };
-    return caseOf([[cond('isnull', [v]), S('')]], cat(S(''), ...tokens.map(x => (x.t === 'lit' ? S(x.v) : piece(x.t)))), 'string');
+    return caseOf([[cond('isnull', [v]), S('')]], pieces(tokens), 'string');
   }
 
   return { generalNumber, generalDate, combineValues, replaceNth, parseDatetime, codePoint, formatNumber, formatDate };

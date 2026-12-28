@@ -12,7 +12,7 @@
 // yyyy h hh n nn s ss ttttt AM/PM am/pm A/P a/p AMPM c / :, m and mm being minutes right
 // after h or hh; and General Date, Long Date, Medium Date, Short Date, Long Time, Medium Time,
 // Short Time.
-import { unsupported } from './errors.js?v=865c03c';
+import { unsupported } from './errors.js?v=e44b254';
 
 const NUMBER_NAMES = {
   'general number': { general: true },
@@ -29,12 +29,62 @@ const NUMBER_NAMES = {
 const DATE_NAMES = {
   'general date': 'c',
   'long date': 'dddd, mmmm d, yyyy',
-  'medium date': 'dddd, mmmm d, yyyy',
+  'medium date': 'dd-mmm-yy',
   'short date': 'm/d/yyyy',
   'long time': 'h:nn:ss AM/PM',
-  'medium time': 'h:nn:ss AM/PM',
+  'medium time': 'hh:nn AM/PM',
   'short time': 'hh:nn',
 };
+
+// FORMAT's cultures other than en-US (its third argument): the separators Power BI writes
+// numbers with, and the named formats that differ from en-US's, as patterns (.NET's culture
+// data: its short and long date and long time, and its currency). `names`: how day and month
+// names are written (en: as en-US; intl: the culture's; ja: as en-US, Power BI's answers:
+// adv-ty-format-ja-names). What is not here is refused.
+const CULTURES = {
+  'en-GB': { decimal: '.', group: ',', names: 'en', currency: '£#,##0.00;-£#,##0.00',
+    dates: { 'short date': 'dd/mm/yyyy', 'long date': 'dd mmmm yyyy', 'long time': 'hh:nn:ss' } },
+  'en-IN': { decimal: '.', group: ',', names: 'en' },
+  'fr-FR': { decimal: ',', group: ' ', names: 'intl', currency: '#,##0.00 €;-#,##0.00 €',
+    dates: { 'short date': 'dd/mm/yyyy', 'long date': 'dddd d mmmm yyyy', 'long time': 'hh:nn:ss' } },
+  'fr-CH': { decimal: ',', group: ' ', names: 'intl' },
+  'de-DE': { decimal: ',', group: '.', names: 'intl', currency: '#,##0.00 €;-#,##0.00 €',
+    dates: { 'short date': 'dd.mm.yyyy', 'long date': 'dddd, d. mmmm yyyy', 'long time': 'hh:nn:ss' } },
+  'de-CH': { decimal: '.', group: '’', names: 'intl' },
+  'es-ES': { decimal: ',', group: '.', names: 'intl', currency: '#,##0.00 €;-#,##0.00 €',
+    dates: { 'short date': 'dd/mm/yyyy', 'long date': 'dddd, d "de" mmmm "de" yyyy', 'long time': 'h:nn:ss' } },
+  'ja-JP': { decimal: '.', group: ',', names: 'ja', currency: '¥#,##0;-¥#,##0',
+    dates: { 'short date': 'yyyy/mm/dd', 'long date': 'yyyy"年"m"月"d"日"', 'long time': 'h:nn:ss' } },
+};
+const SHORT = { fr: 'fr-FR', de: 'de-DE', es: 'es-ES', ja: 'ja-JP' };
+
+// A culture by its name (any case; en and en-US: null, FORMAT's own), or refused.
+export function culture(name) {
+  if (/^en(-us)?$/i.test(name)) return null;
+  const key = SHORT[name.toLowerCase()] ?? Object.keys(CULTURES).find(k => k.toLowerCase() === name.toLowerCase());
+  if (!key) throw unsupported(`FORMAT locale ${name}`);
+  return { name: key, ...CULTURES[key] };
+}
+export const cultureNamed = name => (name ? { name, ...CULTURES[name] } : null);
+
+// A named format in a culture: its pattern there (General Date: c, written in the culture), or
+// refused where the culture's is not known.
+export function culturePattern(fmt, cul) {
+  const low = fmt.trim().toLowerCase();
+  if (!cul) return fmt;
+  if (low === 'currency') {
+    if (!cul.currency) throw unsupported(`FORMAT "Currency" in ${cul.name}`);
+    return cul.currency;
+  }
+  if (low in DATE_NAMES && low !== 'general date') {
+    const p = cul.dates?.[low];
+    if (!p) throw unsupported(`FORMAT "${fmt.trim()}" in ${cul.name}`);
+    return p;
+  }
+  return fmt;
+}
+// The date pattern of a culture's General Date: its short date, and its long time.
+export const generalDateOf = cul => ({ date: dateFormat(cul.dates['short date']), time: dateFormat(cul.dates['long time']) });
 
 // Splits on ; outside quotes and escapes.
 function sections(fmt) {
@@ -60,8 +110,10 @@ export function numberFormat(fmt) {
   if (named && typeof named === 'object') return named;
   const text = named ?? fmt;
   if (!text.trim()) return { general: true };
-  const parts = sections(text);
-  if (parts.length > 3) throw unsupported(`FORMAT "${fmt}": more than three sections`);
+  let parts = sections(text);
+  if (parts.length > 4) throw unsupported(`FORMAT "${fmt}": more than four sections`);
+  // A fourth section is a text's (Excel's): a number is written by the first three.
+  if (parts.length === 4) parts = parts.slice(0, 3);
   return { sections: parts.map((p, i) => (i > 0 && p === '' ? null : section(p))) };
 }
 
@@ -93,7 +145,9 @@ function section(src) {
       i += n - 1;
       continue;
     }
-    if (c === '%') { pct++; tokens.push({ t: 'lit', v: '%' }); continue; }
+    // A % scales by 100 after a digit placeholder only; before the first it is a % (Power BI:
+    // FORMAT(0.5, "%0.0") is "%0.5", FORMAT(0.5, "%0%") "%50%").
+    if (c === '%') { if (tokens.some(x => x.t === 'int' || x.t === 'frac')) pct++; tokens.push({ t: 'lit', v: '%' }); continue; }
     if ((c === 'E' || c === 'e') && (src[i + 1] === '+' || src[i + 1] === '-') && placeholder(src[i + 2] ?? '') && part !== 'exp') {
       sci = { upper: c === 'E', plus: src[i + 1] === '+' };
       tokens.push({ t: 'exp' });
@@ -109,7 +163,7 @@ function section(src) {
   const inner = ints.length > 1 && tokens.slice(ints[0], ints.at(-1)).some(x => x.t === 'lit');
   const intChars = ints.map(i => tokens[i].c), firstZero = intChars.indexOf('0');
   const nFrac = count('frac');
-  if (nFrac > 22) throw unsupported('FORMAT with more than 22 decimal places');
+  if (nFrac > 37) throw unsupported('FORMAT with more than 37 decimal places');
   return {
     tokens, thousands, scale, pct, sci, point: tokens.some(x => x.t === 'point'),
     // The integer digits always shown: from the first 0 placeholder on ("#,##0" one, "000" three).

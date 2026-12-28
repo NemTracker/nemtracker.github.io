@@ -6,18 +6,25 @@
 // functions (text.js: a number or a date as text, COMBINEVALUES, SUBSTITUTE's instance, text as
 // a date, UNICODE); FORMAT is a named function of the plan's that each dialect writes
 // (format_number, format_date).
-import * as P from '../plan.js?v=865c03c';
-import { semantic, unsupported } from '../errors.js?v=865c03c';
-import { mapKids, mapScalars } from './decorrelate.js?v=865c03c';
-import { clone } from './clone.js?v=865c03c';
-import { definitions, refsIn } from './text.js?v=865c03c';
+import * as P from '../plan.js?v=e44b254';
+import { semantic, unsupported } from '../errors.js?v=e44b254';
+import { mapKids, mapScalars } from './decorrelate.js?v=e44b254';
+import { clone } from './clone.js?v=e44b254';
+import { definitions, refsIn } from './text.js?v=e44b254';
+import { financialArgs } from '../functions/financial.js?v=e44b254';
+import { cultureNamed } from '../format.js?v=e44b254';
 
 // A value a definition reads more than once (text.js): bound, a column of a projection below the
 // relation whose scalars read it (one projection for each depth of them); where no relation is
 // in hand (a join's condition, a row of constants), written where it is read.
 let lets = null;
+let inTry = 0;      // inside IFERROR or ISERROR: a value that holds an error not bound (they split it)
+let inBranch = 0;   // inside a CASE/IF result branch: do not hoist raising expressions out of it
+let seen = null;   // the scalars of this relation already written (a value read twice is bound the second time)
 function bind(expr, name = 'v') {
-  if (!lets || expr.k === 'ref' || expr.k === 'lit') return expr;
+  // (Not a value that holds DAX's error: IFERROR splits the value from its errors, which a
+  // column bound below would hide.)
+  if (!lets || expr.k === 'ref' || expr.k === 'lit' || (inTry && holdsError(expr))) return expr;
   const reads = refsIn(expr);
   const layer = 1 + Math.max(0, ...lets.filter(l => reads.has(l.col)).map(l => l.layer));
   const col = P.newCol(name, expr.t ?? 'string', { nn: !!expr.nn });
@@ -39,18 +46,25 @@ function hoist(r, out, bound) {
   return { ...out, src };
 }
 
-export function standard(root) {
-  for (const d of root.defs ?? []) d.rel = R(d.rel);
-  return { ...R(root), defs: root.defs };
+// `sqlText`: two constant texts are left for the engine to compare, by its collation.
+let sqlText = false;
+export function standard(root, o = {}) {
+  sqlText = !!o.sqlText;
+  try {
+    for (const d of root.defs ?? []) d.rel = R(d.rel);
+    return { ...R(root), defs: root.defs };
+  } finally { sqlText = false; }
 }
 
 function R(r) {
   r = mapKids(r, R);
-  const outer = lets;
+  const outer = lets, outerSeen = seen;
   lets = SCOPED.has(r.k) ? [] : null;
+  seen = lets ? new Map() : null;
   let out;
   try {
-    if (r.k === 'select') out = { ...r, pred: L(r.pred, true) };
+    // (A filter's condition that is a number or a text, FILTER(t, [Value]): the condition it is read as.)
+    if (r.k === 'select') { const p = L(r.pred, true); out = { ...r, pred: isNum(p.t) || p.t === 'string' ? bool(p, true) : p }; }
     else if (r.k === 'join' && r.on) out = { ...r, on: L(r.on, true) };
     // A value of two kinds is text, as DAX writes it (2000, not the engine's 2000.0): a column of
     // one given a number or a date (a calculation group's level whose item is a number, beside one
@@ -62,7 +76,7 @@ function R(r) {
       }) };
     } else out = mapScalars(r, x => L(x, false));
     if (lets?.length) out = hoist(r, out, lets);
-  } finally { lets = outer; }
+  } finally { lets = outer; seen = outerSeen; }
   return out.k === 'aggregate' ? aggregates(out) : out;
 }
 
@@ -170,12 +184,15 @@ function plainAggregates(r) {
       case 'dcount0': if (x.k !== 'fn') v = agg('count_distinct', x); break;
       case 'dcountnb': if (x.k !== 'fn') v = nonzero(agg('count_distinct', x)); break;
       case 'dcount': if (x.k !== 'fn') v = pop('add', [agg('count_distinct', x), agg('max', blanks(x))], 'int'); break;
-      case 'countblank': v = nonzero(agg('sum', blanks(x))); break;
+      // A text's blanks and its empty texts (Power BI counts "" with them).
+      case 'countblank': v = nonzero(agg('sum', x.t === 'string' ? caseOf([[cond('or', [cond('isnull', [x]), cond('eq', [x, lit('', 'string')])]), one]], zero, 'int') : blanks(x))); break;
       case 'hasone': if (x.k !== 'fn') v = coalesce(cond('eq', [pop('add', [agg('count_distinct', x), agg('max', blanks(x))], 'int'), one]), lit(false, 'bool')); break;
       case 'onlyone': v = caseOf([[cond('eq', [agg('count_star', null), one]), agg('min', x, a.col.t)]], lit(null, a.col.t), a.col.t); break;
       // Several values where one is expected: DAX's error.
       case 'single': v = caseOf([[cond('gt', [agg('count_star', null), one]), error(MANY, a.col.t)]], agg('min', x, a.col.t), a.col.t); break;
       case 'concat': aggs.push({ ...a, fn: 'string_agg' }); break;
+      // RANKX's sum in a fixed order: the standard sum with its order (Substrait's sorts).
+      case 'ordered_sum': aggs.push({ ...a, fn: 'sum' }); break;
     }
     if (v) out.push({ col: a.col, expr: v });
     else if (aggs.length === n) aggs.push(a);   // DAX's (a percentile, a count of several columns)
@@ -188,11 +205,37 @@ function plainAggregates(r) {
 
 // --- the plan's standard operators -------------------------------------------------------
 const lit = (v, t) => ({ k: 'lit', v, t, nn: v !== null });
-const pop = (op, a, t, nn = false, extra = {}) => ({ k: 'pop', op, a, t, nn, ...extra });
+// (A whole number worked out of constants is one: 12 months times -1, a month and one more.)
+const FOLD = { add: (a, b) => a + b, sub: (a, b) => a - b, mul: (a, b) => a * b, neg: a => -a };
+const pop = (op, a, t, nn = false, extra = {}) => {
+  if (t === 'int' && FOLD[op] && a.every(x => x.k === 'lit' && x.t === 'int' && Number.isSafeInteger(x.v))) {
+    const v = FOLD[op](...a.map(x => x.v));
+    if (Number.isSafeInteger(v)) return lit(v + 0, 'int');
+  }
+  return { k: 'pop', op, a, t, nn, ...extra };
+};
 const cond = (op, a) => pop(op, a, 'bool', true);
 const call = (name, a, t, nn = false) => pop('call', a, t, nn, { name });
 // DAX's runtime error: the query fails with the message.
 const error = (msg, t) => call('error', [lit(msg, 'string')], t);
+const mayRaise = x => {
+  if (!x || typeof x !== 'object') return false;
+  if (x.k === 'pop' && x.op === 'call' && (x.name === 'error' || x.name === 'parse_number')) return true;
+  if (x.k === 'case') return x.w.some(([c, v]) => mayRaise(c) || mayRaise(v)) || mayRaise(x.e);
+  return Array.isArray(x.a) && x.a.some(mayRaise);
+};
+// A constant text as Power BI holds it (UTF-16 units), through LEFT, RIGHT and MID of constants;
+// else undefined.
+function utf16Of(x) {
+  if (x?.k === 'lit') return typeof x.v === 'string' ? x.v : undefined;
+  if (x?.k !== 'pop' || x.op !== 'call' || !x.a.slice(1).every(v => v.k === 'lit' && Number.isInteger(v.v))) return undefined;
+  const s = utf16Of(x.a[0]), [n, m] = x.a.slice(1).map(v => v.v);
+  if (s === undefined || n < 0 || m < 0) return undefined;
+  if (x.name === 'left') return s.slice(0, n);
+  if (x.name === 'right') return n ? s.slice(-n) : '';
+  if (x.name === 'substring' && n >= 1) return s.substr(n - 1, m);
+  return undefined;
+}
 const MANY = 'A table of multiple values was supplied where a single value was expected.';
 const FIXED = 'DAX: the result of a conversion or arithmetic operation is too large or too small for a fixed decimal number';
 const cast = (x, to) => pop('cast', [x], to, x.nn, { to });
@@ -207,13 +250,29 @@ const cmpJs = (o, a, b) => ({ eq: a === b, ne: a !== b, lt: a < b, le: a <= b, g
 
 // A scalar, lowered; `pred`: where it is a condition of a σ or a join (unknown keeps no row).
 export function L(x, pred = false) {
+  // The same node of the plan read again (a DAX variable used twice, itself made of such): the
+  // second reading is a column bound once, not the expression written again.
+  if (!seen || pred || (x.k !== 'op' && x.k !== 'fn' && x.k !== 'case')) return L0(x, pred);
+  const prior = seen.get(x);
+  if (prior) { if (!prior.ref) prior.ref = bind(prior.out, 'v'); return prior.ref; }
+  const entry = { out: null, ref: null };
+  seen.set(x, entry);
+  entry.out = L0(x, pred);
+  return entry.out;
+}
+function L0(x, pred) {
   switch (x.k) {
     case 'op': return op(x, pred);
     case 'fn': return fn(x);
     // Values of different kinds together (a number or a text): as text, as DAX writes them.
     case 'case': {
-      const V = v => (x.t === 'variant' ? asText(L(v)) : L(v));
-      return { ...x, w: x.w.map(([c, v]) => [L(c, true), V(v)]), e: V(x.e) };
+      const V = v => {
+        inBranch++;
+        try { return x.nativeVariant ? call('dax_variant', [L(v)], 'variant', v.nn) : x.t === 'variant' ? asText(L(v)) : L(v); }
+        finally { inBranch--; }
+      };
+      const C = c => { const p = L(c, true); return isNum(p.t) || p.t === 'string' ? bool(p, true) : p; };
+      return { ...x, w: x.w.map(([c, v]) => [C(c), V(v)]), e: V(x.e) };
     }
     case 'pop': return { ...x, a: x.a.map(a => L(a, pred && (x.op === 'and' || x.op === 'or'))) };
     case 'exists': return { ...x, rel: R(x.rel) };
@@ -227,23 +286,77 @@ const N = v => (v.t === 'int' && (v.k === 'lit' || v.k === 'ref') ? cast(v, 'int
 function bool(v, pred) {
   if (v.t === 'bool' || v.t === 'blank' || v.t === 'variant') return v.nn || pred ? v : coalesce(v, lit(false, 'bool'));
   if (isNum(v.t)) return cond('ne', [coalesce(v, lit(0, 'int')), lit(0, 'int')]);
-  // (A text or a date is no condition: DAX's error, as the compiler gave it before the plan.)
+  if (v.t === 'string') return textBool(v);
+  // (A date is no condition: DAX's error, as the compiler gave it before the plan.)
   throw semantic(`a ${v.t} cannot be used as TRUE/FALSE`);
+}
+// A text as a condition, as Power BI reads one: true and false (in any case) themselves, a number
+// its being other than 0, an empty text (and a blank) FALSE; any other text DAX's error, where
+// it is computed (edges audit-text-condition-*).
+function textBool(v) {
+  const NUMBER = '^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$', NOT_BOOL = 'DAX: Cannot convert value of type Text to type True/False';
+  const S = s => lit(s, 'string'), no = lit(false, 'bool');
+  if (v.k === 'lit' && typeof v.v === 'string') {
+    const s = v.v.toLowerCase();
+    if (s === 'true' || s === 'false' || s === '') return lit(s === 'true', 'bool');
+    return new RegExp(NUMBER).test(s) ? lit(Number(s) !== 0, 'bool') : error(NOT_BOOL, 'bool');
+  }
+  const t = bind(call('lower', [v.nn ? v : coalesce(v, S(''))], 'string'), 'bt');
+  const isNumber = bind(cond('and', [cond('ne', [t, S('')]), cond('eq', [call('regexp_replace', [t, S(NUMBER), S('')], 'string'), S('')])]), 'bn');
+  // (Cast only what is a number: an engine may compute a branch's constant it does not take.)
+  const n = cast(caseOf([[isNumber, t]], lit(null, 'string'), 'string'), 'double');
+  return caseOf([
+    [cond('eq', [t, S('true')]), lit(true, 'bool')],
+    [cond('or', [cond('eq', [t, S('false')]), cond('eq', [t, S('')])]), no],
+    [isNumber, cond('ne', [n, lit(0, 'int')])],
+  ], error(NOT_BOOL, 'bool'), 'bool');
+}
+
+// Whole numbers in arithmetic: 64 bits that wrap around, as Power BI's do (9223372036854775807 + 1
+// is -9223372036854775808). Of constants, the constant it comes to.
+const intLit = v => v?.k === 'lit' && v.t === 'int' && (typeof v.v === 'bigint' || Number.isSafeInteger(v.v));
+const INT_OPS = { add: (a, b) => a + b, sub: (a, b) => a - b, mul: (a, b) => a * b, neg: a => -a };
+function wrapped(o, args) {
+  const n = BigInt.asIntN(64, INT_OPS[o](...args.map(v => BigInt(v.v))));
+  return lit(n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n, 'int');
 }
 
 function op(x, pred) {
   const keep = () => ({ ...x, a: x.a.map(a => L(a)) });
-  const [l, r] = x.a.map(a => L(a, pred && (x.op === 'and' || x.op === 'or')));
+  const [l, right] = x.a.map(a => L(a, pred && (x.op === 'and' || x.op === 'or')));
+  // Number minus date is numeric. Use the normal subtraction rules for blank operands.
+  const r = x.op === 'sub' && isNum(l.t) && isDate(right.t) ? serialOf(right) : right;
+  if (INT_OPS[x.op] && x.t === 'int' && intLit(l) && (x.op === 'neg' || intLit(r))) return wrapped(x.op, x.op === 'neg' ? [l] : [l, r]);
   switch (x.op) {
     case 'add': case 'sub': {
       const name = x.op;
-      if (isDate(l.t) && isNum(r.t)) return r.t === 'int' ? call('add_days', [l, name === 'sub' ? pop('neg', [r], 'int') : r], l.t) : fromSerial(pop(name, [serial(l), r], 'double'));
-      if (name === 'add' && isNum(l.t) && isDate(r.t)) return l.t === 'int' ? call('add_days', [r, l], r.t) : fromSerial(pop('add', [l, serial(r)], 'double'));
+      // A date and a number, either blank where it is computed (a measure): the blank is 0 (day
+      // zero for the date), the result blank only when both are (patterns
+      // blind20261206x47654918857-0044: a first purchase less a blank sales measure is the date).
+      const dateNum = (l, r) => (isDate(l.t) ? (r.t === 'int' ? call('add_days', [l, name === 'sub' ? pop('neg', [r], 'int') : r], l.t) : fromSerial(serialOp(name, serial(l), r)))
+        : l.t === 'int' ? call('add_days', [r, l], r.t) : fromSerial(serialOp('add', l, serial(r))));
+      if (isDate(l.t) && isNum(r.t) || name === 'add' && isNum(l.t) && isDate(r.t)) {
+        if (l.nn && r.nn) return dateNum(l, r);
+        const z = v => (v.nn ? v : coalesce(v, isDate(v.t) ? (v.t === 'date' ? cast(Z0, 'date') : Z0) : lit(0, v.t)));
+        const v = dateNum(z(l), z(r));
+        return l.nn || r.nn ? v : caseOf([[cond('and', [cond('isnull', [l]), cond('isnull', [r])]), lit(null, v.t)]], v, v.t);
+      }
+      // A blank date less a date (or a date less a blank one): the blank is day zero; a blank
+      // less a blank is blank.
+      if (name === 'sub' && isDate(l.t) && isDate(r.t) && !(l.nn && r.nn)) {
+        const z = v => (v.nn ? v : coalesce(v, v.t === 'date' ? cast(Z0, 'date') : Z0));
+        const d = l.t === 'date' && r.t === 'date' ? call('date_diff_day', [z(r), z(l)], 'int') : pop('sub', [serial(z(l)), serial(z(r))], 'double');
+        return caseOf([[cond('and', [cond('isnull', [l]), cond('isnull', [r])]), lit(null, d.t)]], d, d.t);
+      }
       if (name === 'sub' && l.t === 'date' && r.t === 'date') return call('date_diff_day', [r, l], 'int');
       // A date minus a date: the days between them, a fraction of one with a time; a date and
       // time plus another: the second's time since day zero added to the first.
       if (name === 'sub' && isDate(l.t) && isDate(r.t)) return pop('sub', [serial(l), serial(r)], 'double');
       if (isDate(l.t) && isDate(r.t)) return caseOf([[cond('and', [cond('isnull', [l]), cond('isnull', [r])]), lit(null, 'datetime')]], fromSerial(pop('add', [coalesce(serial(l), int(0)), coalesce(serial(r), int(0))], 'double')), 'datetime');
+      // A blank and a date: the blank is day zero's 0 (a date plus a blank is the date; a blank
+      // less a date is minus its serial number).
+      if (l.t === 'blank' && isDate(r.t)) return name === 'add' ? r : pop('neg', [serialOf(r)], 'double');
+      if (isDate(l.t) && r.t === 'blank') return l;
       if (isDate(l.t) || isDate(r.t)) return keep();
       if (l.nn && r.nn) return pop(name, [N(l), N(r)], x.t, true);
       if (l.nn) return pop(name, [N(l), coalesce(r, lit(0, 'int'))], x.t, true);
@@ -253,7 +366,8 @@ function op(x, pred) {
     }
     case 'mul': return pop('mul', [N(l), N(r)], x.t, x.nn);
     // x / BLANK() is x / 0; BLANK() / x is blank.
-    case 'div': return pop('div', [l, r.nn ? r : coalesce(r, lit(0, 'int'))], x.t);
+    // (Marked DAX's: to ISERROR and IFERROR, a division by zero is an error, though its value is infinity.)
+    case 'div': return pop('div', [l, r.nn ? r : coalesce(r, lit(0, 'int'))], x.t, false, { dax: true });
     case 'pow': return call('power', [l, r], x.t);
     case 'neg': return pop('neg', [N(l)], x.t, x.nn);
     case 'eq': case 'ne': case 'lt': case 'le': case 'gt': case 'ge': return compare(x.op, l, r, pred);
@@ -267,11 +381,17 @@ function op(x, pred) {
     case 'concat': {
       const a = asText(l), b = asText(r);
       const t = v => (v.nn ? v : coalesce(v, lit('', 'string')));
-      return pop('concat', [t(a), t(b)], 'string', true);
+      const v = pop('concat', [t(a), t(b)], 'string', true);
+      // A blank and a blank are a blank (BLANK() & BLANK()); either text, the texts.
+      return a.nn || b.nn ? v : caseOf([[cond('and', [cond('isnull', [a]), cond('isnull', [b])]), lit(null, 'string')]], v, 'string');
     }
     case 'in': {
       // Compared with ==: a blank is only a blank.
-      const v = l, vals = x.a.slice(1).map(a => L(a));
+      // A date and numbers: the date's serial number (DATE(2024, 1, 1) IN {45292}); a number
+      // among dates, theirs.
+      let v = l, vals = x.a.slice(1).map(a => L(a));
+      if (isDate(v.t) && vals.some(y => isNum(y.t))) v = serialOf(v);
+      if (isNum(v.t)) vals = vals.map(y => (isDate(y.t) ? serialOf(y) : y));
       const isNull = y => y.k === 'lit' && y.v === null;
       const sure = vals.filter(y => !isNull(y) && (y.k === 'lit' || y.nn)), maybe = vals.filter(y => !isNull(y) && !(y.k === 'lit' || y.nn));
       const parts = [];
@@ -286,12 +406,35 @@ function op(x, pred) {
 
 // DAX compares a blank as the other side's default (0, "", FALSE); a comparison is never blank.
 // The kinds of value DAX does not compare a text with (Power BI's names for them).
-const KIND = { string: 'Text', int: 'Integer', double: 'Number', decimal: 'Currency', datetime: 'Date', date: 'Date' };
+const KIND = { string: 'Text', int: 'Integer', double: 'Number', decimal: 'Currency', datetime: 'Date', date: 'Date', bool: 'True/False' };
+// Equality of two constants ignores case but not accents (adv-ty-compare-accented-case).
+// Leave ordering to the same culture-aware sort keys as a column comparison.
+const TEXT_EQUALITY = new Intl.Collator('en', { sensitivity: 'accent' });
+const EXPAND = s => s.normalize('NFC').replace(/ß/g, 'ss').replace(/æ/g, 'ae').replace(/Æ/g, 'AE').replace(/œ/g, 'oe').replace(/Œ/g, 'OE');
 function compare(o, l, r, pred) {
-  // A text and a number or a date: DAX's error (a value of two kinds, or a blank, is compared as
-  // it is: its kind is known only row by row).
+  if (!sqlText && (o === 'eq' || o === 'ne') && l.k === 'lit' && r.k === 'lit' && typeof l.v === 'string' && typeof r.v === 'string') {
+    const equal = TEXT_EQUALITY.compare(EXPAND(l.v), EXPAND(r.v)) === 0;
+    return lit(o === 'eq' ? equal : !equal, 'bool');
+  }
+  // A text and a number or a date: DAX's error where the comparison is evaluated, not where it
+  // is written (a branch of SWITCH that is never taken compares nothing: patterns
+  // blind20261206x47653105119-0037), and not of a blank (BLANK() < 100 is true). A value of two
+  // kinds is compared as it is: its kind is known only row by row.
   if ((l.t === 'string') !== (r.t === 'string') && KIND[l.t] && KIND[r.t]) {
-    throw semantic(`comparison operations do not support comparing values of type ${KIND[l.t]} with values of type ${KIND[r.t]}. Consider using the VALUE or FORMAT function to convert one of the values.`);
+    const msg = `DAX: comparison operations do not support comparing values of type ${KIND[l.t]} with values of type ${KIND[r.t]}. Consider using the VALUE or FORMAT function to convert one of the values.`;
+    const [txt, other] = l.t === 'string' ? [l, r] : [r, l];
+    if (txt.nn || txt.k === 'lit') return error(msg, 'bool');
+    // A blank text is "" to a number's side: compared as the number's blank, 0.
+    const asBlank = compare(o, l.t === 'string' ? lit(null, 'blank') : l, r.t === 'string' ? lit(null, 'blank') : r, pred);
+    return caseOf([[cond('isnull', [txt]), asBlank]], error(msg, 'bool'), 'bool');
+  }
+  // A date and a number: the date's serial number (days since 1899-12-30) and the number.
+  if (isDate(l.t) && isNum(r.t)) l = serialOf(l);
+  else if (isNum(l.t) && isDate(r.t)) r = serialOf(r);
+  // A logical and a number: DAX's error too (TRUE() = 1 does not compare).
+  if ((l.t === 'bool' && isNum(r.t)) || (isNum(l.t) && r.t === 'bool')) {
+    const [b, n] = l.t === 'bool' ? [l, r] : [r, l];
+    throw semantic(`DAX comparison operations do not support comparing values of type True/False with values of type ${KIND[n.t]}. Consider using the VALUE or FORMAT function to convert one of the values.`);
   }
   const t = [l.t, r.t].find(y => y !== 'blank' && y !== 'variant') ?? 'int';
   if (l.nn && r.nn) return cond(o, [l, r]);
@@ -315,28 +458,212 @@ const int = v => lit(v, 'int');
 // with a fraction or a date to_text (as DAX writes it: 15 digits, a date en-US), which each
 // dialect writes.
 function asText(v) {
-  if (v.t === 'string' || v.t === 'blank') return v;
+  // (A variant is text already: a value of mixed kinds this pass wrote as text, in a SWITCH of one.)
+  if (v.t === 'string' || v.t === 'blank' || v.t === 'variant') return v;
   if (v.t === 'int') return cast(v, 'string');
   if (v.t === 'bool') return caseOf([[cond('eq', [v, lit(true, 'bool')]), lit('TRUE', 'string')], [cond('eq', [v, lit(false, 'bool')]), lit('FALSE', 'string')]], lit(null, 'string'), 'string');
-  return isDate(v.t) ? DEF.generalDate(v) : DEF.generalNumber(v);
+  // (A number's a definition, general_number, which a dialect may write with its own: T-SQL's FORMAT.)
+  return isDate(v.t) ? DEF.generalDate(v) : P.defined('general_number', [v], DEF.generalNumber(v));
 }
 // A value read to 15 significant digits, as Power BI does before it cuts one (0.29 * 100 is
 // 28.999999999999996 in binary; ROUNDDOWN(0.29, 2) is 0.29).
 // Scaled: v * 10^k rounded to a whole number, over 10^k (round(v, k) of a double rounds its binary
 // value on some engines, DuckDB 2.0.1's: 0.50005, a hair below, to 0.5 at 4 places, not 0.5001).
 const g15 = v => {
+  v = bind(v, 'g');
   const p10 = () => call('power', [lit(10, 'double'), pop('sub', [int(14), call('floor', [call('log10', [call('abs', [v], 'double')], 'double')], 'double')], 'double')], 'double');
   return caseOf([[cond('eq', [v, int(0)]), lit(0, 'double')]],
     pop('div', [call('round', [pop('mul', [v, p10()], 'double'), int(0)], 'double'), p10()], 'double'), 'double');
 };
 // A value read to 15 digits, rounded to a whole number half away from zero.
-const halfAway = v => pop('mul', [call('sign', [v], 'double'), call('floor', [pop('add', [g15(call('abs', [v], 'double')), lit(0.5, 'double')], 'double')], 'double')], 'double');
+const halfAway = v => {
+  v = bind(v, 'ha');
+  return pop('mul', [call('sign', [v], 'double'), call('floor', [pop('add', [g15(call('abs', [v], 'double')), lit(0.5, 'double')], 'double')], 'double')], 'double');
+};
 // A date and time as days since day zero (1899-12-30), with the fraction; and back.
 const Z0 = lit('1899-12-30 00:00:00', 'datetime');
 const MICRO = lit(86400000000, 'int');
-const serial = v => pop('div', [call('date_diff_microsecond', [Z0, v], 'int'), MICRO], 'double');
-const fromSerial = n => call('add_microseconds', [Z0, cast(call('round', [pop('mul', [n, MICRO], 'double'), int(0)], 'double'), 'int')], 'datetime');
+// (Of a constant date or date and time: its serial number, here.)
+const DAY0 = Date.UTC(1899, 11, 30);
+const litMs = v => (v.k === 'lit' && typeof v.v === 'string' && /^\d{4}-\d\d-\d\d( \d\d:\d\d:\d\d)?$/.test(v.v) ? Date.parse(`${v.v.length === 10 ? `${v.v}T00:00:00` : v.v.replace(' ', 'T')}Z`) : NaN);
+const serial = v => (Number.isFinite(litMs(v)) ? lit(((litMs(v) - DAY0) * 1000) / 86400000000, 'double') : pop('div', [call('date_diff_microsecond', [Z0, v], 'int'), MICRO], 'double'));
+// Arithmetic of serial numbers, of two constants here.
+const serialOp = (name, a, b) => (a.k === 'lit' && b.k === 'lit' && typeof a.v === 'number' && typeof b.v === 'number'
+  ? lit(name === 'add' ? a.v + b.v : a.v - b.v, 'double') : pop(name, [a, b], 'double'));
+// A date's serial number, keeping a blank one blank.
+const serialOf = v => serial(v.t === 'date' && !Number.isFinite(litMs(v)) ? cast(v, 'datetime') : v);
+// Before day zero, a serial number's whole part counts days back and its fraction the time
+// forward (OLE dates: -1.5 is 1899-12-29 12:00): 2 * trunc(n) - n days from day zero.
+const fromSerial = n => {
+  // (A constant of whole seconds, from day zero on: the date and time, here.)
+  if (n.k === 'lit' && typeof n.v === 'number' && n.v >= 0) {
+    const us = Math.round(n.v * 86400000000);
+    if (us % 1000000 === 0 && us < 2958466 * 86400000000) return lit(new Date(DAY0 + us / 1000).toISOString().slice(0, 19).replace('T', ' '), 'datetime');
+  }
+  const days = n.k === 'lit' && typeof n.v === 'number' && n.v >= 0 ? n
+    : caseOf([[cond('lt', [n, int(0)]), pop('sub', [pop('mul', [int(2), call('trunc', [n], 'double')], 'double'), n], 'double')]], n, 'double');
+  return call('add_microseconds', [Z0, cast(call('round', [pop('mul', [days, MICRO], 'double'), int(0)], 'double'), 'int')], 'datetime');
+};
+// A value as a date and time, for its parts: a number is its date's (a serial number, its time to
+// 1/300 of a second first: SECOND(59.6 / 86400) is 59, HOUR(0.999999) 23 and HOUR(0.99999999) the
+// next day's 0: Power BI's answers); anything else, the value as a date and time.
+const asDatetime = p => (isDate(p.t) ? p : isNum(p.t) ? fromSerial(pop('div', [call('round', [pop('mul', [cast(p, 'double'), lit(86400 * 300, 'double')], 'double'), int(0)], 'double'), lit(86400 * 300, 'double')], 'double')) : cast(p, 'datetime'));
 const dow = v => call('extract_dow', [v], 'int');   // Sunday 0 .. Saturday 6
+// IFERROR(value, alternative) and ISERROR(value): the value lowered as one expression (nothing
+// bound below it), then split in two: the value with each of DAX's errors in it a blank, and
+// the condition under which an error is reached (a CASE takes only the branch its conditions
+// choose). A value whose errors are in a relation inside it (a subquery) cannot be split: it
+// stays as it is, an error failing the query.
+function tryOf(x) {
+  // (Values bound as anywhere else, bind leaving out those that hold an error; a value read twice
+  // not bound again here: its error, if any, IFERROR splits.)
+  // (A value of two kinds not: written as text, its binds stack projections that a later pass
+  // reads through, each doubling it: test/errors.test.js.)
+  const outer = [lets, seen];
+  let v;
+  if (x.t === 'variant' || x.a[0].t === 'variant') lets = null;
+  seen = null;
+  inTry++;
+  try { v = L(x.a[0]); } finally { [lets, seen] = outer; inTry--; }
+  const sp = split(v);
+  if (x.name === 'iserror') return sp ? sp.err : lit(false, 'bool');
+  if (!sp || isFalse(sp.err)) return sp ? sp.v : v;
+  return caseOf([[sp.err, L(x.a[1])]], sp.v, x.t);
+}
+const FALSE = lit(false, 'bool'), TRUE = lit(true, 'bool');
+const isFalse = e => e.k === 'lit' && e.v === false;
+const orElse = (a, b) => (isFalse(a) ? b : isFalse(b) ? a : cond('or', [a, b]));
+const isError = e => e?.k === 'pop' && e.op === 'call' && e.name === 'error';
+// (Each node's answer kept: bind asks of every value it binds, and they share their parts.)
+const ERRORS = new WeakMap();
+function holdsError(e, met = new Set()) {
+  if (!e || typeof e !== 'object' || met.has(e)) return false;
+  if (ERRORS.has(e)) return ERRORS.get(e);
+  met.add(e);
+  const r = isError(e) || Object.values(e).some(v => holdsError(v, met));
+  ERRORS.set(e, r);
+  return r;
+}
+function split(e) {
+  if (!e || typeof e !== 'object' || e.k === 'lit' || e.k === 'ref') return { v: e, err: FALSE };
+  if (isError(e)) return e.escapes ? { v: e, err: FALSE } : { v: lit(null, e.t), err: TRUE };
+  if (e.k === 'case') {
+    const w = [], errs = [];
+    for (const [c, val] of e.w) {
+      const sc = split(c), sv = split(val);
+      if (!sc || !sv) return null;
+      if (!isFalse(sc.err)) errs.push([sc.err, TRUE]);
+      errs.push([sc.v, sv.err]);
+      w.push([sc.v, sv.v]);
+    }
+    const se = split(e.e ?? lit(null, e.t));
+    if (!se) return null;
+    const none = errs.every(([, v]) => isFalse(v)) && isFalse(se.err);
+    return { v: { ...e, w, e: se.v }, err: none ? FALSE : { k: 'case', w: errs, e: se.err, t: 'bool', nn: true } };
+  }
+  if (e.k === 'pop') {
+    const parts = e.a.map(split);
+    if (parts.some(q => !q)) return null;
+    let err = FALSE;
+    // COALESCE takes an argument only when those before it are blank.
+    if (e.op === 'coalesce') {
+      for (let i = parts.length - 1; i >= 0; i--) err = i === parts.length - 1 ? parts[i].err : orElse(parts[i].err, isFalse(err) ? FALSE : cond('and', [cond('isnull', [parts[i].v]), err]));
+    } else for (const q of parts) err = orElse(err, q.err);
+    // DAX's / by zero (ISERROR(1 / 0) is TRUE).
+    if (e.op === 'div' && e.dax) err = orElse(err, cond('eq', [parts[1].v, int(0)]));
+    return { v: { ...e, a: parts.map(q => q.v) }, err };
+  }
+  return holdsError(e) ? null : { v: e, err: FALSE };
+}
+// The values a function of DAX's has no result for: its error (SQL gives NaN or infinity).
+const outside = (v, lo, hi) => cond('or', [cond('lt', [v, lit(lo, 'double')]), cond('gt', [v, lit(hi, 'double')])]);
+const DOMAIN = {
+  dax_asin: v => outside(v, -1, 1), dax_acos: v => outside(v, -1, 1),
+  dax_cot: v => cond('eq', [v, int(0)]), dax_coth: v => cond('eq', [v, int(0)]),
+  dax_atanh: v => cond('ge', [call('abs', [v], 'double'), int(1)]), dax_acoth: v => cond('le', [call('abs', [v], 'double'), int(1)]),
+  dax_acosh: v => cond('lt', [v, int(1)]),
+};
+const FALLIBLE = new Map([
+  ...Object.keys(financialArgs), 'COMBIN', 'COMBINA', 'PERMUT',
+  'NORM.DIST', 'NORM.INV', 'NORM.S.DIST', 'NORM.S.INV', 'EXPON.DIST', 'POISSON.DIST', 'T.DIST', 'T.DIST.2T',
+  'T.DIST.RT', 'T.INV', 'T.INV.2T', 'CHISQ.DIST', 'CHISQ.DIST.RT', 'CHISQ.INV', 'CHISQ.INV.RT',
+  'BETA.DIST', 'BETA.INV', 'CONFIDENCE.NORM', 'CONFIDENCE.T',
+].map(n => [`dax_${n.toLowerCase().replaceAll('.', '_')}`, n]));
+const domainError = (name, bad, v, t) => caseOf([[bad, error(`DAX: An argument of function '${name}' has the wrong data type or the result is too large or too small`, t)]], v, t);
+
+// VALUE of a text (and a text in arithmetic), as Power BI reads one (en-US): spaces around it,
+// thousands separators and a dollar sign left out, (5) as -5, an exponent; a date (2024-01-01,
+// 6/30/2024) its serial number, a time (12:00, 3:00 PM) its fraction of a day; anything else
+// ("", "abc", "10%") DAX's error.
+function textValue(p) {
+  const S = v => lit(v, 'string');
+  const number = '^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$';
+  // A constant that reads as a number: its value, here (the SQL below for it is long).
+  if (p.k === 'lit' && typeof p.v === 'string') {
+    const s = p.v.replace(/^ +| +$/g, '').replaceAll(',', '').replaceAll('$', '');
+    const neg = /^\(.*\)$/.test(s), inner = neg ? s.slice(1, -1) : s;
+    if (new RegExp(number).test(inner)) return lit(neg ? -Number(inner) : Number(inner), 'double');
+    // Else the branch below it takes, chosen here: a date's, a time's, or DAX's error.
+    const tt = p.v.replace(/^ +| +$/g, '');
+    if (/^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$/.test(tt) || /^[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4}$/.test(tt)) { const d = lit(tt, 'string'); return serialOf(P.defined('parse_datetime', [d], DEF.parseDatetime(d))); }
+    if (!/^[0-9]{1,2}:[0-9]{2}(:[0-9]{2})? ?([AaPp][Mm])?$/.test(tt)) return error('DAX: Cannot convert value of type Text to type Number', 'double');
+  }
+  const raw = bind(p, 'vraw');
+  const parsed = bind(P.defined('parse_number', [raw], (() => {
+    const t = bind(call('trim', [raw], 'string'), 'vt');
+    const is = (x, re) => cond('and', [cond('ne', [x, S('')]), cond('eq', [call('regexp_replace', [x, S(re), S('')], 'string'), S('')])]);
+    const grab = (re, k = '\\1') => call('regexp_replace', [t, S(re), S(k)], 'string');
+    const s1 = bind(call('replace', [call('replace', [t, S(','), S('')], 'string'), S('$'), S('')], 'string'), 'vs');
+    const neg = bind(is(s1, '^\\(.*\\)$'), 'vneg');
+    const inner = bind(caseOf([[neg, call('substring', [s1, int(2), pop('sub', [call('length', [s1], 'int'), int(2)], 'int')], 'string')]], s1, 'string'), 'vin');
+    const isNumber = bind(is(inner, number), 'visn');
+    const n = bind(cast(caseOf([[isNumber, inner]], lit(null, 'string'), 'string'), 'double'), 'vn');
+    const h = cast(grab('^([0-9]+):[\\s\\S]*$'), 'int'), m = cast(grab('^[0-9]+:([0-9]+)[\\s\\S]*$'), 'int');
+    const sec = caseOf([[is(t, '^[0-9]+:[0-9]+:[0-9]+[\\s\\S]*$'), cast(grab('^[0-9]+:[0-9]+:([0-9]+)[\\s\\S]*$'), 'int')]], int(0), 'int');
+    const pm = is(t, '^[\\s\\S]*[Pp][Mm]$'), am = is(t, '^[\\s\\S]*[Aa][Mm]$');
+    const hour = caseOf([[cond('and', [pm, cond('lt', [h, int(12)])]), pop('add', [h, int(12)], 'int')], [cond('and', [am, cond('eq', [h, int(12)])]), int(0)]], h, 'int');
+    const time = pop('div', [pop('add', [pop('add', [pop('mul', [hour, int(3600)], 'int'), pop('mul', [m, int(60)], 'int')], 'int'), sec], 'int'), lit(86400, 'double')], 'double');
+    return caseOf([
+      [cond('isnull', [raw]), lit(null, 'double')],
+      [isNumber, caseOf([[neg, pop('neg', [n], 'double')]], n, 'double')],
+      [cond('or', [is(t, '^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$'), is(t, '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$')]), serialOf(P.defined('parse_datetime', [t], DEF.parseDatetime(t)))],
+      [is(t, '^[0-9]{1,2}:[0-9]{2}(:[0-9]{2})? ?([AaPp][Mm])?$'), time],
+    ], lit(null, 'double'), 'double');
+  })()), 'vp');
+  return caseOf([[cond('and', [cond('notnull', [raw]), cond('isnull', [parsed])]), error('DAX: Cannot convert value of type Text to type Number', 'double')]], parsed, 'double');
+}
+
+// Text as a date and time: an ISO constant (YYYY-MM-DD) a cast, or DAX's error where it is no
+// date (2023-02-29); else parse_datetime (DAX's en-US forms too: 3/5/2024, March 5, 2024),
+// named, as an engine with its own parser of dates writes it. A text it reads as no date is
+// DAX's error (a blank where the parser has none: IFERROR(DATEVALUE("2023-02-29"), ...) takes the
+// alternative).
+const NOT_DATE = 'DAX: Cannot convert value of type Text to type Date';
+function textDate(p) {
+  const m = p.k === 'lit' ? /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d))?)?$/.exec(p.v) : null;
+  if (m) {
+    const [y, mo, d, h = 0, mi = 0, sec = 0] = m.slice(1).map(v => (v === undefined ? undefined : Number(v)));
+    const at = new Date(Date.UTC(y, mo - 1, d));
+    const valid = at.getUTCFullYear() === y && at.getUTCMonth() === mo - 1 && at.getUTCDate() === d && h < 24 && mi < 60 && sec < 60;
+    return valid ? cast(p, 'datetime') : error(NOT_DATE, 'datetime');
+  }
+  const t = bind(p, 'dtx');
+  const v = bind(P.defined('parse_datetime', [t], DEF.parseDatetime(t)), 'dtv');
+  return caseOf([[cond('and', [cond('notnull', [t]), cond('isnull', [v])]), error(NOT_DATE, 'datetime')]], v, 'datetime');
+}
+
+// A SEARCH pattern as a regular expression: ? any one character, * any run of them, ~ the
+// character after it as itself; the rest as themselves.
+const wildcard = p => {
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i];
+    if (ch === '~' && i + 1 < p.length) { out += esc(p[++i]); continue; }
+    out += ch === '?' ? '[\\s\\S]' : ch === '*' ? '[\\s\\S]*?' : esc(ch);
+  }
+  return out;
+};
+const esc = ch => (/[\\^$.|?*+()[\]{}]/.test(ch) ? '\\' + ch : ch);
 const tcat = (...xs) => xs.reduce((l, r) => pop('concat', [l, r], 'string', true));
 
 // WEEKNUM(date, type): weeks of the year from the week holding January 1, starting on Sunday
@@ -363,21 +690,43 @@ function weeknum(d, type) {
 }
 
 function fn(x) {
+  if (x.name === 'iferror' || x.name === 'iserror') return tryOf(x);
   const a = x.a.map(v => L(v));
+  if (x.name.startsWith('dax_') && x.name !== 'dax_format_number' && x.name !== 'dax_format_date') {
+    const v = call(x.name, a, x.t, x.nn), bad = DOMAIN[x.name]?.(a[0]);
+    if (bad) return domainError(x.name.slice(4).toUpperCase(), bad, v, x.t);
+    // A financial or statistical function's arguments it has no answer for (each dialect's
+    // definition gives NaN for them): DAX's error, which IFERROR catches.
+    if (x.t === 'double' && FALLIBLE.has(x.name)) {
+      const b = bind(v, 'fx');
+      return domainError(FALLIBLE.get(x.name), call('isnan', [b], 'bool'), b, x.t);
+    }
+    return v;
+  }
   const keep = () => ({ ...x, a });
   const T = i => asText(a[i]);
   const [p, q, s] = a;
   switch (x.name) {
     case 'isblank': return cond('isnull', [p]);
+    // A value of mixed kinds' number, or its text (blank when it holds the other kind): each
+    // dialect reads its kind (functions/aggregate.js numbersOnly).
+    case 'variant_number': return call('variant_number', [p], 'double');
+    case 'variant_text': return call('variant_text', [p], 'string');
     // DAX's ERROR: the query fails with its message.
-    case 'error': return call('error', [T(0)], x.t === 'variant' ? 'string' : x.t);
+    // (escapes: an error IFERROR and ISERROR do not catch, as Power BI's does not: tryOf.)
+    case 'error': { const e = call('error', [T(0)], x.t === 'variant' ? 'string' : x.t); if (x.escapes) e.escapes = true; return e; }
     // The date and time the query runs at (Substrait's execution context: its current date, its
     // current timestamp in the session's zone or in UTC), each named, as each engine has its own.
     case 'today': case 'now': case 'utctoday': case 'utcnow': return call(x.name, [], 'datetime', true);
     // REPT of the count rounded (REPT("ab", 2.7) is "ababab"), FACT of the number's whole part
     // (FACT(5.9) is 120): Power BI's (contoso/functions/functions-fact-rept).
-    case 'rept': return call('rept', [T(0), cast(halfAway(q), 'int')], 'string');
-    case 'fact': return call('fact', [cast(call('trunc', [p], 'double'), 'int')], 'int');
+    case 'rept': return domainError('REPT', cond('lt', [q, int(0)]), call('rept', [T(0), cast(halfAway(q), 'int')], 'string'), 'string');
+    // A number (FACT(170) is past a 64-bit whole number); of a negative number, or of one past
+    // 170 (past a double), DAX's error (Power BI: FACT(171) raises).
+    case 'fact': {
+      const n = bind(cast(call('trunc', [p], 'double'), 'int'), 'fn');
+      return domainError('FACT', cond('or', [cond('lt', [n, int(0)]), cond('gt', [n, int(170)])]), call('fact', [n], 'double'), 'double');
+    }
     // EVEN and ODD: away from zero, to the next even or odd whole number (ODD(0) is 1).
     case 'even': return cast(pop('mul', [pop('mul', [call('sign', [p], 'double'), call('ceil', [pop('div', [call('abs', [p], 'double'), int(2)], 'double')], 'double')], 'double'), int(2)], 'double'), 'int');
     case 'odd': {
@@ -385,7 +734,8 @@ function fn(x) {
       return cast(caseOf([[cond('lt', [p, int(0)]), pop('neg', [up(call('abs', [p], 'double'))], 'double')]], up(p), 'double'), 'int');
     }
     // REPLACE: num characters from start replaced by the new text.
-    case 'replace': return tcat(call('left', [T(0), pop('sub', [q, int(1)], 'int')], 'string'), T(3), call('substring_from', [T(0), pop('add', [q, s], 'int')], 'string'));
+    // A blank new text is "" (REPLACE("abc", 2, 1, BLANK()) is "ac").
+    case 'replace': return tcat(call('left', [T(0), pop('sub', [q, int(1)], 'int')], 'string'), coalesce(T(3), lit('', 'string')), call('substring_from', [T(0), pop('add', [q, s], 'int')], 'string'));
     case 'weeknum': return weeknum(p, q);
     // A fixed decimal: four places; past its range (922337203685477.5808, as 922337203685477 and
     // 0.5808: each a double exactly) DAX's error. The value bound once (named twice, an engine
@@ -401,10 +751,32 @@ function fn(x) {
       return caseOf([[cond('ge', [pop('sub', [call('abs', [v], v.t), lit(922337203685477, 'int')], v.t), lit(0.5808, 'double')]), error(FIXED, 'decimal')]],
         four, 'decimal');
     }
+    // A fixed decimal's four places where the value is one (ir.fixedIf), else the decimal number.
+    case 'fixedif': return caseOf([[bool(p, true), q]], s, 'double');
     // Values of different kinds together (a number or a text): as text, as DAX writes them.
     case 'coalesce': return x.t === 'variant' ? coalesce(...a.map(asText)) : coalesce(...a);
-    case 'divide': return a.length === 2 ? pop('div', [p, pop('nullif', [q, lit(0, 'int')], q.t)], x.t)
-      : caseOf([[cond('eq', [coalesce(q, lit(0, 'int')), lit(0, 'int')]), s]], pop('div', [p, q], x.t), x.t);
+    // Two fixed decimals: their ten-thousandths divided, as whole numbers (exact as doubles), so
+    // the quotient is rounded once, as Power BI's is (TPC-DS SF1 fuzz3-0126: 25.56359375, its
+    // doubles' quotient a tick off on a 9-digit boundary).
+    // Power BI: DIVIDE(BLANK(), b) is BLANK without reading b; guard with CASE WHEN p IS NULL
+    // whenever b may raise a runtime error so SQL `/` cannot evaluate b eagerly on mixed chunks.
+    case 'divide': {
+      const bp = (!p.nn && mayRaise(q)) || a.length > 2 ? bind(p, 'dn') : p;
+      const bq = !mayRaise(q) ? bind(q, 'dd')
+        : inBranch ? q
+        : !bp.nn ? bind(caseOf([[cond('notnull', [bp]), q]], lit(null, q.t), q.t), 'dd')
+        : bind(q, 'dd');
+      const guardBlank = body => (!bp.nn && mayRaise(bq) ? caseOf([[cond('isnull', [bp]), lit(null, x.t)]], body, x.t) : body);
+      if (x.a[0]?.t === 'decimal' && x.a[1]?.t === 'decimal') {
+        const ticks = v => cast(cast(call('round', [pop('mul', [v, lit(10000, 'int')], 'double'), lit(0, 'int')], 'double'), 'int'), 'double');
+        const [tp, tq] = [ticks(bp), ticks(bq)];
+        return a.length === 2 ? guardBlank(pop('div', [tp, pop('nullif', [tq, lit(0, 'int')], 'double')], x.t))
+          : caseOf([[cond('isnull', [bp]), lit(null, x.t)], [cond('eq', [coalesce(bq, lit(0, 'int')), lit(0, 'int')]), s]], pop('div', [tp, tq], x.t), x.t);
+      }
+      return a.length === 2 ? guardBlank(pop('div', [bp, pop('nullif', [bq, lit(0, 'int')], bq.t)], x.t))
+      // (A blank numerator: a blank, whatever the alternative: DIVIDE(BLANK(), 0, 5) is blank.)
+        : caseOf([[cond('isnull', [bp]), lit(null, x.t)], [cond('eq', [coalesce(bq, lit(0, 'int')), lit(0, 'int')]), s]], pop('div', [bp, bq], x.t), x.t);
+    }
     // A fixed decimal over a whole number: the exact quotient of ten-thousandths, rounded half
     // away from zero, in whole numbers (|n| div |d|, and one more when twice the remainder is at
     // least |d|). Over 0 (or, for DIVIDE, a blank): as / and DIVIDE do with any number.
@@ -415,17 +787,39 @@ function fn(x) {
       const up = caseOf([[cond('ge', [pop('mul', [lit(2, 'int'), call('mod', [an, ad], 'int')], 'int'), ad]), lit(1, 'int')]], lit(0, 'int'), 'int');
       const signed = pop('mul', [pop('mul', [call('sign', [n], 'int'), call('sign', [d], 'int')], 'int'), pop('add', [call('idiv', [an, ad], 'int'), up], 'int')], 'int');
       const zero = x.name === 'cydiv' ? pop('div', [cast(call('sign', [n], 'int'), 'double'), lit(0, 'int')], 'double') : (s ?? lit(null, 'double'));
+      // DIVIDE's quotient stays exact: its whole part and its ten-thousandths as fixed decimals, added
+      // (a double holds no 17 digits: 9000000000000.0001 / 1 lost its last tick).
+      if (x.name === 'cydivide') {
+        const sg = pop('mul', [call('sign', [n], 'int'), call('sign', [d], 'int')], 'int');
+        const m = pop('add', [call('idiv', [an, ad], 'int'), up], 'int');
+        const whole = pop('mul', [sg, call('idiv', [m, lit(10000, 'int')], 'int')], 'int');
+        const ticks = pop('mul', [sg, call('mod', [m, lit(10000, 'int')], 'int')], 'int');
+        const exact = pop('add', [cast(whole, 'decimal'), cast(pop('div', [ticks, lit(10000, 'int')], 'double'), 'decimal')], 'decimal');
+        return caseOf([[cond('eq', [coalesce(d, lit(0, 'int')), lit(0, 'int')]), cast(zero, 'decimal')]], exact, 'decimal');
+      }
       return caseOf([[cond('eq', [coalesce(d, lit(0, 'int')), lit(0, 'int')]), zero]], pop('div', [signed, lit(10000, 'int')], 'double'), 'double');
     }
+    // The number rounded to a whole one, a blank as 0 (Power BI: ISEVEN(2.9) is false,
+    // ISEVEN(BLANK()) true).
     case 'iseven': case 'isodd': {
-      const n = cast(call('trunc', [p], 'double'), 'int');
+      const v = coalesce(p, lit(0, 'int'));
+      const n = p.t === 'int' ? v : cast(halfAway(cast(v, 'double')), 'int');
       return cond(x.name === 'iseven' ? 'eq' : 'ne', [call('mod', [n, lit(2, 'int')], 'int'), lit(0, 'int')]);
     }
     case 'abs': case 'sign': case 'sqrt': case 'exp': case 'ln': case 'log10': case 'power': return call(x.name, a, x.t);
-    case 'log': return pop('div', [call('ln', [p], 'double'), call('ln', [q], 'double')], 'double');
+    // To base 10, log10's (exact at powers of ten: LOG(1000) is 3).
+    case 'log': return q.k === 'lit' && q.v === 10 ? call('log10', [p], 'double') : pop('div', [call('ln', [p], 'double'), call('ln', [q], 'double')], 'double');
     // DAX's MOD: the sign of the divisor.
-    case 'mod': return pop('sub', [p, pop('mul', [q, call('floor', [pop('div', [p, q], 'double')], 'double')], x.t)], x.t);
-    case 'quotient': return cast(call('trunc', [pop('div', [p, q], 'double')], 'double'), 'int');
+    case 'mod': {
+      // Whole operands stay whole: a double quotient loses the low bit of a key past 2^53.
+      if (p.t === 'int' && q.t === 'int' && x.t === 'int') {
+        const m = bind(call('mod', [p, q], 'int'), 'mdm'), z = lit(0, 'int');
+        const off = cond('or', [cond('and', [cond('lt', [m, z]), cond('gt', [q, z])]), cond('and', [cond('gt', [m, z]), cond('lt', [q, z])])]);
+        return caseOf([[off, pop('add', [m, q], 'int')]], m, 'int');
+      }
+      return pop('sub', [p, pop('mul', [q, call('floor', [pop('div', [p, q], 'double')], 'double')], x.t)], x.t);
+    }
+    case 'quotient': if (p.t === 'int' && q.t === 'int') return call('idiv', [p, q], 'int'); return cast(call('trunc', [pop('div', [p, q], 'double')], 'double'), 'int');
     case 'int': return cast(call('floor', [p], 'double'), 'int');
     // Half away from zero, of the value read to 15 digits (ROUND(1.005, 2) is 1.01: 1.005 is
     // 1.00499… in binary, which an engine's round takes down).
@@ -434,80 +828,179 @@ function fn(x) {
       const r = pop('div', [halfAway(pop('mul', [p, k], 'double')), k], 'double');
       return x.t === 'double' ? r : cast(r, x.t);
     }
-    case 'value': return cast(p, 'double');
+    case 'value': return p.t === 'string' ? textValue(p) : cast(p, 'double');
     case 'greatest': case 'least': return call(x.name, x.t === 'variant' ? a.map(asText) : a, x.t);
     case 'upper': case 'lower': return call(x.name, [T(0)], 'string');
     case 'len': return call('length', [T(0)], 'int');
-    case 'left': case 'right': return call(x.name, [T(0), q ?? int(1)], 'string');
-    case 'mid': return call('substring', [T(0), q, s], 'string');
-    case 'trim_ends': return call('trim', [T(0)], 'string');
+    // A negative count, and MID's start before the first character, are DAX's error ("An argument
+    // of function 'LEFT' has the wrong data type or has an invalid value").
+    case 'left': case 'right': {
+      const n = q ?? int(1), v = call(x.name, [T(0), n], 'string');
+      if ((n.k === 'lit' && n.v >= 0) || (n.k === 'pop' && n.op === 'call' && n.name === 'length')) return v;
+      return caseOf([[cond('lt', [n, int(0)]), error(`DAX: ${x.name.toUpperCase()}: the number of characters is negative`, 'string')]], v, 'string');
+    }
+    case 'mid': {
+      const v = call('substring', [T(0), q, s], 'string');
+      const bad = [...(q.k === 'lit' && q.v >= 1 ? [] : [cond('lt', [q, int(1)])]), ...(s.k === 'lit' && s.v >= 0 ? [] : [cond('lt', [s, int(0)])])];
+      return bad.length ? caseOf(bad.map(b => [b, error('DAX: MID: the start is before the first character, or the length negative', 'string')]), v, 'string') : v;
+    }
     // DAX's TRIM: the spaces at the ends gone, and each run of them inside one space.
     case 'trim': return call('regexp_replace', [call('trim', [T(0)], 'string'), lit(' {2,}', 'string'), lit(' ', 'string')], 'string');
+    // Standard Substrait SQL string primitives (SQL.TRIM / LTRIM / RTRIM / LIKE / REGEXP_*).
+    case 'sql_trim': return call('trim', [T(0), a[1] ? T(1) : lit(' \t\r\n', 'string')], 'string');
+    case 'ltrim': case 'rtrim': return call(x.name, [T(0), a[1] ? T(1) : lit(' \t\r\n', 'string')], 'string');
+    case 'like': case 'regexp_like': return call(x.name, [T(0), T(1)], 'bool');
+    case 'regexp_extract': return call('regexp_extract', [T(0), T(1)], 'string');
+    case 'regexp_replace': return call('regexp_replace', [T(0), T(1), T(2)], 'string');
+    case 'regexp_count': return call('regexp_count', [T(0), T(1)], 'int');
     // EXACT: named, as T-SQL's (its = takes no trailing spaces, by its collation) is its own.
     case 'exact': return P.defined('exact', [T(0), T(1)], cond('eq', [coalesce(T(0), lit('', 'string')), coalesce(T(1), lit('', 'string'))]));
     case 'containsstringexact': return call('contains', [coalesce(T(0), lit('', 'string')), coalesce(T(1), lit('', 'string'))], 'bool', true);
-    case 'containsstring': return call('contains', [call('lower', [coalesce(T(0), lit('', 'string'))], 'string'), call('lower', [coalesce(T(1), lit('', 'string'))], 'string')], 'bool', true);
+    // CONTAINSSTRING: without regard to case, SEARCH's wildcards (? one character, * any, ~ the
+    // next literally) in a constant; a blank text holds nothing, "" neither (Power BI:
+    // CONTAINSSTRING(BLANK(), "") is FALSE, CONTAINSSTRING("abc", "") TRUE).
+    case 'containsstring': {
+      const within = call('lower', [T(0)], 'string');
+      const wild = a[1].k === 'lit' && typeof a[1].v === 'string' && /[?*~]/.test(a[1].v) ? wildcard(a[1].v.toLowerCase()) : null;
+      const found = wild != null
+        ? call('contains', [call('regexp_replace', [within, lit(wild, 'string'), lit('\u0001', 'string')], 'string'), lit('\u0001', 'string')], 'bool', true)
+        : call('contains', [within, call('lower', [coalesce(T(1), lit('', 'string'))], 'string')], 'bool', true);
+      return caseOf([[cond('isnull', [T(0)]), lit(false, 'bool')]], found, 'bool');
+    }
     // UNICODE: named, as an engine's own function of a character's code (any character) is.
-    case 'unicode': return P.defined('unicode', [T(0)], DEF.codePoint(T(0)));
+    // (A constant text cut in UTF-16 units, as Power BI cuts it, starting with half of a character
+    // outside the basic plane: DAX's error, UNICODE(LEFT("😀a", 1)), adv-ty-unicode-surrogates.)
+    case 'unicode': {
+      const s = utf16Of(a[0]), u = s?.charCodeAt(0);
+      if (u >= 0xD800 && u <= 0xDFFF && !(u <= 0xDBFF && s.charCodeAt(1) >= 0xDC00 && s.charCodeAt(1) <= 0xDFFF)) return error("DAX: UNICODE: half of a character", x.t);
+      return P.defined('unicode', [T(0)], DEF.codePoint(T(0)));
+    }
     // FIND(text, within, start, notfound), and SEARCH without regard to case.
     case 'find': case 'search': {
-      const low = v => (x.name === 'search' ? call('lower', [v], 'string') : v);
+      // (SEARCH's ø is an o: Power BI's SEARCH("O", "København") is 2, its Ō no O: adv-ty-search-unicode-columns.)
+      const low = v => (x.name === 'search' ? call('replace', [call('lower', [v], 'string'), lit('ø', 'string'), lit('o', 'string')], 'string') : v);
       const within = call('substring_from', [coalesce(T(1), lit('', 'string')), s], 'string');
-      const pos = call('strpos', [low(within), low(coalesce(T(0), lit('', 'string')))], 'int');
+      // SEARCH's wildcards (? one character, * any, ~ the next literally) in a constant: the
+      // first match marked by a character no text holds, its place that character's.
+      // An empty text to find is found at 1, whatever the start (Power BI: SEARCH("", "abc", 2) is 1).
+      if (a[0].k === 'lit' && a[0].v === '' ) return int(1);
+      const wild = x.name === 'search' && a[0].k === 'lit' && typeof a[0].v === 'string' && /[?*~]/.test(a[0].v) ? wildcard(a[0].v.toLowerCase()) : null;
+      const pos = wild != null
+        ? call('strpos', [call('regexp_replace', [low(within), lit(`^([\\s\\S]*?)${wild}[\\s\\S]*$`, 'string'), lit('\\1\u0001', 'string')], 'string'), lit('\u0001', 'string')], 'int')
+        : call('strpos', [low(within), low(coalesce(T(0), lit('', 'string')))], 'int');
       return caseOf([[cond('eq', [pos, int(0)]), a[3]]], pop('add', [pos, pop('sub', [s, int(1)], 'int')], 'int'), 'int');
     }
-    // (An instance number below 1: DAX's error.)
-    case 'substitute': return a.length === 3 ? call('replace', [T(0), T(1), T(2)], 'string')
-      : caseOf([[cond('lt', [a[3], int(1)]), error('DAX: SUBSTITUTE: the instance number must be 1 or more', 'string')]], DEF.replaceNth(T(0), T(1), T(2), a[3]), 'string');
-    // A path's items ("|" between them): "" holds none, a blank path's length is blank, a
-    // position past either end is blank.
-    case 'pathlength': return caseOf([[cond('eq', [T(0), lit('', 'string')]), int(0)]], pop('add', [pop('sub', [call('length', [T(0)], 'int'), call('length', [call('replace', [T(0), lit('|', 'string'), lit('', 'string')], 'string')], 'int')], 'int'), int(1)], 'int'), 'int');
+    // (An instance number below 1: DAX's error.) A blank new text is "" (Power BI:
+    // SUBSTITUTE("abc", "b", BLANK()) is "ac").
+    case 'substitute': {
+      // A far occurrence the body writes as one regular expression: as it is; else a function a
+      // dialect can write natively (T-SQL: each position named once).
+      const nth = (...v) => { const e = DEF.replaceNth(...v); return e.k === 'pop' && e.op === 'call' && e.name === 'regexp_replace' ? e : P.defined('replace_nth', v, e); };
+      const neu = T(2).k === 'lit' && T(2).v != null ? T(2) : coalesce(T(2), lit('', 'string'));
+      return a.length === 3 ? call('replace', [T(0), T(1), neu], 'string')
+        : caseOf([[cond('lt', [a[3], int(1)]), error('DAX: SUBSTITUTE: the instance number must be 1 or more', 'string')]], nth(T(0), T(1), neu, a[3]), 'string');
+    }
+    // A path's items ("|" between them): "" holds one (Power BI: PATHLENGTH("") is 1), a blank
+    // path's length is blank, a position past either end is blank.
+    case 'pathlength': return pop('add', [pop('sub', [call('length', [T(0)], 'int'), call('length', [call('replace', [T(0), lit('|', 'string'), lit('', 'string')], 'string')], 'int')], 'int'), int(1)], 'int');
     case 'pathitem': case 'pathitemreverse': {
       const len = fn({ ...x, name: 'pathlength', a: [x.a[0]] });
       const at = x.name === 'pathitem' ? cast(q, 'int') : pop('add', [pop('sub', [len, cast(q, 'int')], 'int'), int(1)], 'int');
       // (Its position within the path: a part's at 0 or below is no part on some engines, an
-      // error on others.)
-      const within = x.name === 'pathitem' ? cond('ge', [q, int(1)]) : cond('and', [cond('ge', [q, int(1)]), cond('ge', [at, int(1)])]);
-      return caseOf([[within, pop('nullif', [call('split_part', [T(0), lit('|', 'string'), at], 'string'), lit('', 'string')], 'string')]], lit(null, 'string'), 'string');
+      // error on others. Checking 1 <= at <= len preserves empty items like PATHITEM("||", 2) = ""
+      // while returning BLANK past either end or for a blank path.)
+      const within = x.name === 'pathitem'
+        ? cond('and', [cond('ge', [at, int(1)]), cond('le', [at, len])])
+        : cond('and', [cond('ge', [q, int(1)]), cond('ge', [at, int(1)])]);
+      return caseOf([[within, call('split_part', [T(0), lit('|', 'string'), at], 'string')]], lit(null, 'string'), 'string');
     }
     case 'pathcontains': return coalesce(cond('gt', [call('strpos', [tcat(lit('|', 'string'), pop('nullif', [T(0), lit('', 'string')], 'string'), lit('|', 'string')), tcat(lit('|', 'string'), T(1), lit('|', 'string'))], 'int'), int(0)]), lit(false, 'bool'));
     case 'weekday': {
-      const d = dow(p), monday = call('mod', [pop('add', [d, int(6)], 'int'), int(7)], 'int');
-      return caseOf([[cond('eq', [cast(q, 'int'), int(2)]), pop('add', [monday, int(1)], 'int')], [cond('eq', [cast(q, 'int'), int(3)]), monday]], pop('add', [d, int(1)], 'int'), 'int');
+      const d = dow(asDatetime(p)), monday = call('mod', [pop('add', [d, int(6)], 'int'), int(7)], 'int');
+      // (11: Monday 1 to Sunday 7, as 2: Power BI's WEEKDAY(DATE(2024, 1, 1), 11) is 1.)
+      // 12 to 17: Tuesday 1 .. Sunday 1 (Power BI: WEEKDAY(DATE(2024, 1, 1), 12) is 7, 17 is 2); any
+      // other type DAX's error (WEEKDAY(DATE(2024, 1, 1), 4) raises).
+      const k = cast(q, 'int');
+      const from = call('mod', [pop('add', [pop('sub', [monday, pop('sub', [k, int(11)], 'int')], 'int'), int(7)], 'int'), int(7)], 'int');
+      return caseOf([
+        [cond('eq', [k, int(1)]), pop('add', [d, int(1)], 'int')],
+        [cond('eq', [k, int(2)]), pop('add', [monday, int(1)], 'int')],
+        [cond('eq', [k, int(3)]), monday],
+        [cond('and', [cond('ge', [k, int(11)]), cond('le', [k, int(17)])]), pop('add', [from, int(1)], 'int')],
+      ], error("An argument of function 'WEEKDAY' has the wrong data type or has an invalid value.", 'int'), 'int');
     }
-    case 'date': return call('add_days', [call('add_months', [call('make_date', [cast(p, 'int'), int(1), int(1)], 'date'), pop('sub', [cast(q, 'int'), int(1)], 'int')], 'date'), pop('sub', [cast(s, 'int'), int(1)], 'int')], 'date');
+    // DATE: a year below 100 is that many years after 1900 (DATE(-1, 1, 1) is 1899-01-01); months past 12 or before 1 roll into the years around,
+    // days past the month's end into the months after. A day before 1, or a year past 9999, is
+    // DAX's error (Power BI's answers: DATE(2024, 3, 0) and DATE(10000, 1, 1) raise).
+    case 'date': {
+      const y = caseOf([[cond('le', [cast(p, 'int'), int(99)]), pop('add', [cast(p, 'int'), int(1900)], 'int')]], cast(p, 'int'), 'int');
+      const v = call('add_days', [call('add_months', [call('make_date', [y, int(1), int(1)], 'date'), pop('sub', [cast(q, 'int'), int(1)], 'int')], 'date'), pop('sub', [cast(s, 'int'), int(1)], 'int')], 'date');
+      const bad = [...(s.k === 'lit' && s.v >= 1 ? [] : [cond('lt', [cast(s, 'int'), int(1)])]), ...(p.k === 'lit' && p.v <= 9999 ? [] : [cond('gt', [cast(p, 'int'), int(9999)])])];
+      return bad.length ? caseOf(bad.map(b => [b, error("DAX: An argument of function 'DATE' has the wrong data type or the result is too large or too small", 'date')]), v, 'date') : v;
+    }
     // A time is a date and time on day zero; hours, minutes and seconds past a day carry, the
     // day they make dropped.
     case 'time': {
-      const secs = pop('add', [pop('add', [pop('mul', [cast(p, 'int'), int(3600)], 'int'), pop('mul', [cast(q, 'int'), int(60)], 'int')], 'int'), cast(s, 'double')], 'double');
+      // Of whole-number constants (no part past 32,767): the time itself, here.
+      if ([p, q, s].every(a => a.k === 'lit' && Number.isInteger(a.v) && a.v >= 0 && a.v <= 32767)) {
+        const t = ((p.v * 3600 + q.v * 60 + s.v) % 86400 + 86400) % 86400, two = n => String(n).padStart(2, '0');
+        return lit(`1899-12-30 ${two(Math.floor(t / 3600))}:${two(Math.floor(t / 60) % 60)}:${two(t % 60)}`, 'datetime');
+      }
+      const secs =pop('add', [pop('add', [pop('mul', [cast(p, 'int'), int(3600)], 'int'), pop('mul', [cast(q, 'int'), int(60)], 'int')], 'int'), cast(s, 'double')], 'double');
       const day = pop('sub', [secs, pop('mul', [lit(86400, 'int'), call('floor', [pop('div', [secs, lit(86400, 'int')], 'double')], 'double')], 'double')], 'double');
-      return fromSerial(pop('div', [day, lit(86400, 'int')], 'double'));
+      const v = fromSerial(pop('div', [day, lit(86400, 'int')], 'double'));
+      // A part past 32,767 is DAX's error (TIME(0, 0, 86399) raises; TIME(25, 0, 0) is 1:00).
+      const over = [p, q, s].filter(a => !(a.k === 'lit' && typeof a.v === 'number' && a.v <= 32767)).map(a => cond('gt', [a, int(32767)]));
+      return over.length ? domainError('TIME', over.reduce((x, y) => cond('or', [x, y])), v, 'datetime') : v;
     }
     case 'date_serial': return serial(cast(p, 'datetime'));
     case 'serial_date': return fromSerial(p);
     case 'roundup': { const k = call('power', [int(10), q], 'double'); return pop('div', [pop('mul', [call('sign', [p], 'int'), call('ceil', [g15(pop('mul', [call('abs', [p], 'double'), k], 'double'))], 'double')], 'double'), k], 'double'); }
     case 'rounddown': case 'trunc': { const k = call('power', [int(10), q], 'double'); return pop('div', [call('trunc', [g15(pop('mul', [p, k], 'double'))], 'double'), k], 'double'); }
+    // CEILING and FLOOR to a multiple: of 0, 0; a positive number to a negative multiple, DAX's error.
     case 'ceiling': case 'floor': {
       const f = x.name === 'ceiling' ? 'ceil' : 'floor';
-      return q ? pop('mul', [call(f, [g15(pop('div', [p, q], 'double'))], 'double'), q], 'double') : call(f, [p], 'double');
+      if (!q) return call(f, [p], 'double');
+      const v = caseOf([[cond('eq', [q, int(0)]), lit(0, 'double')]], pop('mul', [call(f, [g15(pop('div', [p, q], 'double'))], 'double'), q], 'double'), 'double');
+      return domainError(x.name.toUpperCase(), cond('and', [cond('gt', [p, int(0)]), cond('lt', [q, int(0)])]), v, 'double');
     }
-    case 'mround': return pop('mul', [halfAway(pop('div', [p, q], 'double')), q], 'double');
+    // MROUND to 0 is 0; a number and a multiple of different signs, DAX's error.
+    case 'mround': {
+      const v = caseOf([[cond('eq', [q, int(0)]), lit(0, 'double')]], pop('mul', [halfAway(pop('div', [p, q], 'double')), q], 'double'), 'double');
+      return domainError('MROUND', cond('lt', [pop('mul', [call('sign', [p], 'int'), call('sign', [q], 'int')], 'int'), int(0)]), v, 'double');
+    }
     // FORMAT: a number or a date by a pattern (parsed: its sections, digits, separators, the
     // names of days and months), as text; COMBINEVALUES: values joined by a separator.
     // FORMAT: the pattern (parsed, as JSON) written out as standard functions (text.js).
     // (Its name and arguments kept beside: an engine with a FORMAT of its own may write that.)
     case 'format_number': return P.defined('format_number', a, DEF.formatNumber(a[0], JSON.parse(x.a[1].v), x.a[0].t));
     case 'format_date': return P.defined('format_date', a, DEF.formatDate(a[0], JSON.parse(x.a[1].v)));
+    // In a culture (its name, the third argument): its separators, its dates' patterns and names.
+    case 'dax_format_number': return P.defined('dax_format_number', a, DEF.formatNumber(a[0], JSON.parse(x.a[1].v), x.a[0].t, cultureNamed(x.a[2].v)));
+    case 'dax_format_date': return P.defined('dax_format_date', a, DEF.formatDate(a[0], JSON.parse(x.a[1].v), cultureNamed(x.a[2].v)));
     case 'combinevalues': return DEF.combineValues(T(0), a.slice(1).map(asText));
     case 'year': case 'month': case 'day': case 'hour': case 'minute': case 'second': case 'quarter':
       // Of a number: its date's (a serial number); of anything else, the value as a date and time.
-      return call(`extract_${x.name}`, [isDate(p.t) ? p : isNum(p.t) ? fromSerial(p) : cast(p, 'datetime')], 'int');
+      // (A number's time to 1/300 of a second first, then its parts: SECOND(59.6 / 86400) is 59,
+      // HOUR(0.999999) 23 and HOUR(0.99999999) the next day's 0: Power BI's answers.)
+      return call(`extract_${x.name}`, [asDatetime(p)], 'int');
+    case 'try_cast': return call('try_cast', [p], x.t);
     case 'cast': {
       const to = q?.v;
       // Text as a date: an ISO literal (YYYY-MM-DD) a cast; else parse_datetime (DAX's en-US
       // forms too: 3/5/2024, March 5, 2024), as each dialect reads it.
-      if (to === 'datetime' && p.t === 'string') return p.k === 'lit' && /^\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d)?)?$/.test(p.v) ? cast(p, to) : DEF.parseDatetime(p);
+      // A literal of a day no month has (2024-02-30) is DAX's error, as the conversion raises it
+      // (Power BI: ISERROR(DATEVALUE("2024-02-30")) is true).
+      if (to === 'datetime' && p.t === 'string' && p.k === 'lit' && /^\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d)?)?$/.test(p.v)) {
+        const [y, m, d] = p.v.slice(0, 10).split('-').map(Number), day = new Date(Date.UTC(y, m - 1, d));
+        return day.getUTCMonth() === m - 1 && day.getUTCDate() === d ? cast(p, to) : error(`DAX: cannot convert the text '${p.v}' to a date`, 'datetime');
+      }
+      if (to === 'datetime' && p.t === 'string') return textDate(p);
       if (to === 'string') return asText(p);
+      // A date as a number is its serial number (days since 1899-12-30, the time a fraction of
+      // one); a number as a date the date of that serial number.
+      if (isDate(p.t) && isNum(to)) return to === 'double' ? serialOf(p) : cast(serialOf(p), to);
+      if (to === 'datetime' && isNum(p.t)) return fromSerial(p);
       return ['int', 'double', 'decimal', 'bool', 'datetime'].includes(to) ? cast(p, to) : keep();
     }
     case 'add_interval': {
@@ -526,7 +1019,7 @@ function fn(x) {
       const next = call('add_months', [call(`date_trunc_${u}`, [p], 'date'), lit(u === 'year' ? 12 : u === 'quarter' ? 3 : 1, 'int')], 'date');
       return call('add_days', [next, lit(-1, 'int')], 'date');
     }
-    case 'eomonth': return call('add_days', [call('add_months', [call('date_trunc_month', [p], 'date'), pop('add', [cast(q, 'int'), lit(1, 'int')], 'int')], 'date'), lit(-1, 'int')], 'date');
+    case 'eomonth': return call('add_days', [call('add_months', [call('date_trunc_month', [p], 'date'), pop('add', [q.k === 'lit' && q.t === 'int' ? q : cast(q, 'int'), lit(1, 'int')], 'int')], 'date'), lit(-1, 'int')], 'date');
     // Weeks that start on Sunday (as SQL Server's DATEDIFF counts them).
     case 'datediff': {
       if (UNIT(s) === 'week') return call('idiv', [call('date_diff_day', [call('add_days', [p, pop('neg', [dow(p)], 'int')], 'date'), call('add_days', [q, pop('neg', [dow(q)], 'int')], 'date')], 'int'), int(7)], 'int');

@@ -15,14 +15,15 @@
 // ALL and the other modifiers, then the filters, each replacing what the context said about
 // its columns unless it is KEEPFILTERS); a measure is its expression under CALCULATE; an
 // aggregate is a scan of its table under the ctx of where it stands.
-import { parseExpression, parseQuery } from './parser.js?v=865c03c';
-import { DaxError, semantic, unsupported } from './errors.js?v=865c03c';
-import { Ctx, EMPTY_CTX, narrow } from './context.js?v=865c03c';
-import { isDateKey, Model, orphanHint } from './model.js?v=865c03c';
-import * as ir from './ir.js?v=865c03c';
-import { dateLit, rowsTable } from './ir.js?v=865c03c';
-import { SCALAR, TABLE, MODIFIERS, minArgs } from './functions/index.js?v=865c03c';
-import { visualTable } from './functions/visual.js?v=865c03c';
+import { parseExpression, parseQuery } from './parser.js?v=e44b254';
+import { DaxError, semantic, unsupported } from './errors.js?v=e44b254';
+import { Ctx, EMPTY_CTX, narrow } from './context.js?v=e44b254';
+import { isDateKey, Model } from './model.js?v=e44b254';
+import * as ir from './ir.js?v=e44b254';
+import { dateLit, rowsTable } from './ir.js?v=e44b254';
+import { SCALAR, SQL_SCALAR, TABLE, MODIFIERS, minArgs, maxArgs } from './functions/index.js?v=e44b254';
+import { visualTable } from './functions/visual.js?v=e44b254';
+import { paddedOf, LOAD_TEXT } from './passes/trim.js?v=e44b254';
 
 const lc = s => String(s).toLowerCase();
 // A column a table function named Table[Column] (ir.qualifiedName), named so.
@@ -31,6 +32,22 @@ const isNamed = (colName, table, name) => {
   return !!q && lc(q.table) === lc(table) && lc(q.name) === lc(name);
 };
 
+// A function the compiler has none of that DAX itself refuses where the query names it: Power
+// BI's rule (a SEMANTIC error), not a query that does not work yet. Null when it is no such name.
+const VISUAL_ONLY = new Set(['LOOKUP', 'LOOKUPWITHTOTALS', 'RANGE']);
+function refused(c, fn, env) {
+  if (fn === 'IGNORE' || fn === 'ROLLUPADDISSUBTOTAL') return semantic(`${fn} function can only be used in the SUMMARIZECOLUMNS function`);
+  // (As ADDMISSINGITEMS' showAll column, say: contoso adv-fn-rollupissubtotal.)
+  if (fn === 'ROLLUPISSUBTOTAL') return semantic('ROLLUPISSUBTOTAL function can only be used on groupBy_ColumnName parameters of the ADDMISSINGITEMS function');
+  if (VISUAL_ONLY.has(fn) && !env?.visual) return semantic(`${fn} can only be used in the expression of a visual calculation`);
+  if (fn === 'EXTERNALMEASURE') return semantic("Cannot find data source in function 'EXTERNALMEASURE': the model reads no remote model");
+  const level = c.model.def?.compatibilityLevel;
+  if ((fn === 'TEXTCONTAINS' || fn === 'TEXTSIMILARITY') && level != null && level < 1708)
+    return semantic(`Full-text search functions (TEXTCONTAINS, TEXTSIMILARITY) require model compatibility level 1708 or higher. The current model compatibility level is ${level}`);
+  // (Every INFO function Power BI has is a table of functions/info.js.)
+  if (fn.startsWith('INFO.')) return semantic(`Failed to resolve name '${fn}'. It is not a valid table, variable, or function name`);
+  return null;
+}
 
 export class Compiler {
   constructor(model, options = {}) {
@@ -47,8 +64,9 @@ export class Compiler {
     // SUMMARIZECOLUMNS by one calculation group's column: split into a level for each item
     // (splitOne, table.js), or not (noSplit); index.js keeps the smaller.
     c.noSplit = this.noSplit;
+    c.functions = new Map();
     this.splitOne = false;
-    const queryVars = new Map(), queryTables = new Map(), queryCols = [];
+    const queryVars = new Map(), queryTables = new Map(), queryCols = [], queryDefs = [], addedTables = [];
     const env0 = c.env({ vars: queryVars, queryTables, queryVarsTop: queryVars });
     // A table WITH VISUAL SHAPE and the COLUMNs defined on it are a visual calculation's.
     const visuals = new Map(q.defines.filter(d => d.kind === 'table' && d.shape).map(d => [lc(d.name), []]));
@@ -59,18 +77,33 @@ export class Compiler {
         if (d.kind === 'table' && d.shape) d = { ...d, e: { k: 'visualtable', input: d.e, shape: d.shape, columns: visuals.get(lc(d.name)), pos: d.pos } };
         if (d.kind === 'measure') {
           const table = model.table(d.table);
-          model.measures.set(lc(d.name), { name: d.name, table, text: null, ast: d.e, query: true });
-        } else if (d.kind === 'var') queryVars.set(lc(d.name), { ast: d.e, env: { ...env0, vars: new Map(queryVars) } });
-        else if (d.kind === 'table') queryTables.set(lc(d.name), { ast: d.e, env: { ...env0, vars: new Map(queryVars) } });
+          // A query measure of a model measure's name replaces it for the query's expressions;
+          // the model's own measures keep the model's (Power BI's answers).
+          const prev = model.measures.get(lc(d.name));
+          model.measures.set(lc(d.name), { name: d.name, table, text: null, ast: d.e, query: true, original: prev && !prev.query ? prev : prev?.original ?? null });
+        } else if (d.kind === 'function') {
+          const name = d.name.toUpperCase();
+          if (c.functions.has(name) || SCALAR.has(name) || TABLE.has(name)) throw semantic(`function ${name} is already defined`);
+          c.functions.set(name, d);
+        } else if (d.kind === 'var') keepFiltersVar(d), queryVars.set(lc(d.name), { ast: d.e, env: { ...env0, vars: new Map(queryVars) } });
+        else if (d.kind === 'table' && d.e.k === 'visualtable') queryTables.set(lc(d.name), { ast: d.e, env: { ...env0, vars: new Map(queryVars) } });
+        // A table the query defines is a table of the model for the query: its columns columns
+        // a filter or a group is on (SUMMARIZECOLUMNS(Bands[Band], ...)), its rows filtered.
+        else if (d.kind === 'table') queryDefs.push([d, new Map(queryVars)]);
         else if (d.kind === 'column') queryCols.push([model.addQueryColumn(model.table(d.table), d.name), d]);
         else throw unsupported(`DEFINE ${d.kind.toUpperCase()}`);
       }
+      for (const [d, vars] of queryDefs) addedTables.push(model.addQueryTable(d.name, c.table(d.e, { ...env0, vars })));
       // A column defined in the query is a calculated column: its expression on a row of its
       // table, in an empty filter context. Unlike the model's, it is computed with the query,
       // so under its row-level security (lower.js).
       for (const [col, d] of queryCols) {
         const row = ir.newRow(col.table.columns.map(x => ({ name: x.name, lineage: x, t: x.type })), 'scan', { base: col.table });
         let expr;
+        // A column that is a measure's reference alone has no type of its own: Power BI refuses it
+        // (adv-ctx-define-column-transition; [m] * 1, or CALCULATE([m]), is one).
+        if (d.e.k === 'col' && !d.e.table && model.measures.has(lc(d.e.name)) && !col.table.columns.some(x => x !== col && lc(x.name) === lc(d.e.name)))
+          throw semantic(`The Variant data type was set on column: '${col.name}'. Columns do not support the Variant data type.`);
         try { expr = c.scalar(d.e, { ...env0, rows: [row] }); } catch (e) {
           if (e instanceof DaxError) e.message = `column '${col.table.name}'[${col.name}]: ${e.message}`;
           throw e;
@@ -83,6 +116,7 @@ export class Compiler {
       return then(evs);
     } finally {
       model.dropQueryColumns(queryCols.map(([col]) => col));
+      model.dropQueryTables(addedTables);
     }
   }
 
@@ -90,21 +124,31 @@ export class Compiler {
     const c = this;
     return q.evaluates.map(ev => {
       let table = c.table(ev.e, env0);
-      // A model column object-level security hides is not a column of the result (EVALUATE of
-      // its table: the other columns).
-      if (table.cols.some(x => x.lineage && c.model.isHidden(x.lineage))) {
+      // A model column object-level security hides, or an internal one, is not a column of the
+      // result (EVALUATE of its table: the other columns).
+      const unseen = x => x.lineage && (x.lineage.internal || c.model.isHidden(x.lineage));
+      if (table.cols.some(unseen)) {
         const r = ir.rowOf(table, 'table');
-        table = ir.project(table, r, table.cols.map((x, i) => [x, i]).filter(([x]) => !(x.lineage && c.model.isHidden(x.lineage))).map(([, i]) => ir.itemOf(r, i)));
+        table = ir.project(table, r, table.cols.map((x, i) => [x, i]).filter(([x]) => !unseen(x)).map(([, i]) => ir.itemOf(r, i)));
       }
-      const row = ir.rowOf(table, 'table');
-      const order = ev.order.map(o => ({ expr: c.scalar(o.e, { ...env0, rows: [row], orderBy: true }), desc: o.desc }));
+      // A column of numbers of either kind (ir.kindOf, `varies`): its kind a hidden last column,
+      // ordered by after it (Power BI: a fixed decimal 4350 after a decimal number 4350, descending:
+      // contoso topn-blank-max-order-by).
+      const width = table.cols.length, items = table.k === 'project' ? table.items : [];
+      const kinds = ev.order.length && !ev.start.length ? items.map((it, i) => (it.expr.kinds && it.expr.varies ? i : -1)).filter(i => i >= 0) : [];
+      if (kinds.length) table = ir.project(table.src, table.row, [...items, ...kinds.map(i => ({ name: `\u0000kind${i}`, expr: items[i].expr.kinds, t: 'int' }))], table.keep);
+      const row = ir.rowOf(table, 'table'), at = new Map(kinds.map((i, j) => [width - items.length + i, width + j]));
+      const order = ev.order.flatMap(o => {
+        const expr = c.scalar(o.e, { ...env0, rows: [row], orderBy: true });
+        return [{ expr, desc: o.desc }, ...(expr.k === 'col' && expr.row === row && at.has(expr.ref) ? [{ expr: ir.col(row, at.get(expr.ref)), desc: o.desc }] : [])];
+      });
       // START AT: constants (or parameters), one per ORDER BY column from the first.
       const start = ev.start.map(v => {
         const x = c.scalar(v, env0);
         if (x.k !== 'lit') throw semantic('START AT takes constants or parameters');
         return x;
       });
-      return { table, row, order, start };
+      return { table, row, order, start, ...(kinds.length ? { width } : {}) };
     });
   }
 
@@ -128,7 +172,7 @@ export class Compiler {
         if (v) return this.isTable(v.ast, v.env);
         return env.queryTables.has(lc(ast.name)) || this.model.hasTable(ast.name);
       }
-      case 'table': case 'visualtable': return true;
+      case 'table': case 'visualtable': case 'ir': return true;
       case 'var': return this.isTable(ast.body, this.withVars(ast.defs, env));
       default: return false;
     }
@@ -180,7 +224,7 @@ export class Compiler {
     const { table, name } = ast;
     if (table) {
       const t = env.vars.get(lc(table)) || env.queryTables.get(lc(table));
-      const m = this.model.measure(name);
+      const m = this.measureNamed(name, env);
       if (!t && m && !this.model.findColumn(table, name)) return this.measureRef(m, env);
       const c = this.rowColumn(env, t ? null : table, name) ?? (t ? this.rowColumn(env, table, name) : null);
       if (c) return this.visible(c, table, name);
@@ -192,11 +236,21 @@ export class Compiler {
       const idx = row.cols.findIndex(x => lc(x.name) === lc(name) && (!x.lineage || lc(x.lineage.name) !== lc(name)));
       if (idx >= 0) return ir.col(row, idx);
     }
-    const m = this.model.measure(name);
-    if (m) return this.measureRef(m, env);
+    // A model column of a row context before a measure of its name (Power BI: in
+    // CONCATENATEX(ALL(Metric[Metric]), [Metric]) [Metric] is the column, though a measure is
+    // named so too: adv-fe-fp-metric-rankx-values).
     const c = this.rowColumn(env, null, name);
     if (c) return this.visible(c, null, name);
+    const m = this.measureNamed(name, env);
+    if (m) return this.measureRef(m, env);
     throw semantic(`there is no column or measure [${name}] here`);
+  }
+
+  // The measure a name is here: in a model measure's or calculation item's expression, the
+  // model's, not a query measure that replaces it.
+  measureNamed(name, env) {
+    const m = this.model.measure(name);
+    return m?.query && m.original && env.modelExpr ? m.original : m;
   }
 
   // [Measure]: its expression under CALCULATE, through the calculation groups the filter
@@ -206,12 +260,27 @@ export class Compiler {
     if (env.stack.includes(m)) throw semantic(`measure [${m.name}] refers to itself`);
     if (env.boolFilter) throw semantic(`a True/False filter of CALCULATE cannot use a measure ([${m.name}]): it has to be FILTER over a table`);
     const ctx = this.transition(env);
-    const x = this.applyGroups(m, { ...env, ctx, rows: [], cg: null }, 0);
+    // The columns of a table of values iterated (ADDCOLUMNS(VALUES(T[c]), ...)): grouped by in
+    // the measure, as its context transition makes them (ISINSCOPE: Power BI's answers).
+    const iterated = env.rows.filter(r => r.kind !== 'scan').flatMap(r => r.cols.map(c => c.lineage).filter(Boolean));
+    const grouped = iterated.length ? new Set([...(env.grouped ?? []), ...iterated]) : env.grouped;
+    let x = this.applyGroups(m, { ...env, ctx, rows: [], cg: null, grouped }, 0);
+    if (x.branchArithmetic) x = { ...x, branchArithmetic: false }; // a measure has its declared result type
+    // In a model with calculation groups a measure's value is a variant, of its own value's type
+    // row by row: an IF or SWITCH of it, a sum with it, keeps that (ir.readsMeasure). Without
+    // them, a measure is of its one type, as an expression written in the query (Power BI:
+    // IF(SUM(..) > 0, [Sales Amount], 0.5) / 7 is rounded in contoso, not in tpcds: probes
+    // fixed-format).
+    if (this.model.calcGroups.length) x = { ...x, measure: true };
+    // A measure that is a text compares with a number as a value of either kind (Power BI: patterns
+    // [Visual Level Label] > 10, blind20261207x47744742458-0086; a text written in the query is its error).
+    if (x.t === 'string' && !x.decl && !x.calculationItem) return { ...x, decl: 'variant', dax: 'variant' };
     return x.decl ? { ...x, dax: x.decl } : x;
   }
   measureBody(m, env) {
+    if (m.window) throw semantic(`windowed metric '${m.name}' requires a SQL GROUP BY query`);
     m.ast ??= parse(m.text, `measure [${m.name}]`);
-    return this.scalar(m.ast, { ...env, cg: null, vars: m.query ? (env.queryVarsTop ?? new Map()) : new Map(), stack: [...env.stack, m] });
+    return this.scalar(m.ast, { ...env, cg: null, vars: m.query ? (env.queryVarsTop ?? new Map()) : new Map(), stack: [...env.stack, m], modelExpr: !m.query });
   }
 
   // --- calculation groups --------------------------------------------------------------
@@ -273,7 +342,8 @@ export class Compiler {
   applyItem(m, env, it, applied) {
     it.ast ??= parse(it.text, `calculation item ${it.name}`);
     const now = new Set([...applied, it]);
-    return this.scalar(it.ast, { ...env, vars: new Map(), cg: { measure: m, applied: now }, cgApplied: now });
+    const value = this.scalar(it.ast, { ...env, vars: new Map(), cg: { measure: m, applied: now }, cgApplied: now, modelExpr: true });
+    return { ...value, calculationItem: true };
   }
 
   // What the filter context selects of a calculation group: { kind: 'none' } when nothing
@@ -376,6 +446,15 @@ export class Compiler {
       case 'onerow':
         if (src.vals[i]?.k !== 'lit') return null;
         return { items: g.items.filter(it => sameValue(value(it, col), src.vals[i].v)), exact: src.cond.k === 'lit' && src.cond.v === true };
+      // A column of a crossjoin is a column of one of its tables.
+      case 'cross': {
+        let at = i;
+        for (const part of src.srcs) {
+          if (at < part.cols.length) return this.itemsOfTable(g, part, at, col);
+          at -= part.cols.length;
+        }
+        return null;
+      }
       case 'union': {
         const parts = src.srcs.map(s => this.itemsOfTable(g, s, i, col));
         if (parts.some(p => !p)) return null;
@@ -386,9 +465,10 @@ export class Compiler {
   }
 
   // SELECTEDMEASURE(): the measure, as a measure reference (context transition), with the
-  // groups applied that are not yet.
+  // groups applied that are not yet. Outside a calculation item, blank (Power BI: a measure
+  // MEASURE Sales[Self] = SELECTEDMEASURE() is blank in ROW).
   selectedMeasure(env) {
-    if (!env.cg) throw semantic('SELECTEDMEASURE() is only valid in a calculation item');
+    if (!env.cg) return ir.BLANK;
     const ctx = this.transition(env);
     return this.applyGroups(env.cg.measure, { ...env, ctx, rows: [], cg: null, cgApplied: env.cg.applied }, 0);
   }
@@ -418,6 +498,18 @@ export class Compiler {
 
   // An iterator's row context. The iteration is also a shadow filter context on the columns it
   // iterates (those with a lineage): their values as iterated, what ALLSELECTED restores.
+  // A value a sort compares (TOPN's order, RANKX's): of a text column read cut (the column holds
+  // a value past LOAD_TEXT: the trailingSpaces option), Power BI's error at a cut value
+  // (adv-fe-data-long-text-topn-all, -sort-and-rank).
+  cutText(x) {
+    if (x.k !== 'col' || x.t !== 'string') return false;
+    const m = typeof x.ref === 'number' ? x.row.cols[x.ref]?.lineage : x.ref;
+    this.padded ??= paddedOf(this.options) ?? (() => false);
+    return !!m && this.padded(m);
+  }
+  pageError() { return ir.fn('error', [ir.lit('Memory error: While attempting to store a string, a string was found that was larger than the page size selected. The operation cannot be completed.', 'string')], 'blank'); }
+  isCut(x) { return ir.op('ge', ir.fn('len', [x], 'int'), ir.lit(LOAD_TEXT)); }
+  sortGuard(x) { return this.cutText(x) ? ir.kase([[this.isCut(x), this.pageError()]], x, 'string') : x; }
   iter(env, row) {
     const cols = new Set(row.cols.map(c => c.lineage).filter(Boolean));
     const shadows = cols.size && row.src ? [...env.shadows, { cols, src: row.src, ctx: env.ctx, row }] : env.shadows;
@@ -425,12 +517,10 @@ export class Compiler {
   }
 
   // The relationships that give a table DAX's blank row: it is the one side of a relationship
-  // whose other side may hold keys it lacks (model.oneSides). None with blankRows false (a
-  // statement that reads one table only: index.js).
+  // whose other side may hold keys it lacks (model.oneSides).
   blankRowRels(table) {
-    if (this.options.blankRows === false || this.options.assumeIntegrity) return [];
-    this.hint ??= orphanHint(this.options);
-    return this.model.blankCapable(table, this.hint) ? this.model.oneSides(table) : [];
+    if (this.options.assumeIntegrity) return [];
+    return this.model.blankCapable(table) ? this.model.oneSides(table) : [];
   }
 
   // Context transition: each row context becomes filters on its columns.
@@ -445,10 +535,22 @@ export class Compiler {
       // when something removes the key's (ALLEXCEPT, REMOVEFILTERS of the key).
       const t = row.base;
       ctx = ctx.remove(c => c.table === t);
-      const cols = t.columns.filter(c => !c.expr);
+      const key0 = t.key && !t.key.expr;
+      const cols = t.columns.filter(c => !c.expr || (key0 && !c.query));
       const key = t.key && !t.key.expr ? { kind: 'bind', cols: [t.key], val: ir.col(row, t.key) } : null;
       if (key) ctx = ctx.add(key);
       for (const c of cols) if (!key || c !== t.key) ctx = ctx.add({ kind: 'bind', cols: [c], val: ir.col(row, c), implied: key });
+      // The row is of its expanded table: the one-side rows it reaches (the dimension row its
+      // foreign key names, or the unknown member) are as much its row as its own columns.
+      for (const [name] of this.model.expand(t, this.model.state(ctx.mods))) {
+        const o = this.model.table(name);
+        if (o === t) continue;
+        ctx = ctx.remove(c => c.table === o);
+        // (via: the row they come from, which ALLSELECTED putting back its iteration takes off.)
+        const ok = o.key && !o.key.expr ? { kind: 'bind', cols: [o.key], val: ir.col(row, o.key), via: row } : null;
+        if (ok) ctx = ctx.add(ok);
+        for (const c of o.columns) if (!c.expr && (!ok || c !== o.key)) ctx = ctx.add({ kind: 'bind', cols: [c], val: ir.col(row, c), implied: ok, via: row });
+      }
       return ctx;
     }
     // Each column's value replaces the filters on it; a date table's date, like a filter
@@ -456,7 +558,7 @@ export class Compiler {
     row.open = false;
     const cols = new Map(row.cols.map((c, i) => [c.lineage, i]).filter(([l]) => l));
     const dates = new Set([...cols.keys()].filter(l => isDateKey(this.model, l)).map(l => l.table));
-    ctx = ctx.remove(x => cols.has(x) || dates.has(x.table));
+    if (!row.src?.keep) ctx = ctx.remove(x => cols.has(x) || dates.has(x.table));
     for (const [l, i] of cols) ctx = ctx.add({ kind: 'bind', cols: [l], val: ir.col(row, row.kind === 'virtual' ? l : i) });
     return ctx;
   }
@@ -465,7 +567,7 @@ export class Compiler {
 
   scalar(ast, env) {
     switch (ast.k) {
-      case 'num': return ir.lit(Number(ast.v), /[.eE]/.test(ast.v) ? 'double' : 'int');
+      case 'num': return /[.eE]/.test(ast.v) ? ir.lit(Number(ast.v), 'double') : ir.lit(wholeOf(ast.v), 'int');
       case 'str': return ir.lit(ast.v, 'string');
       case 'bool': return ir.lit(ast.v, 'bool');
       case 'date': return dateLit(ast.v);
@@ -474,7 +576,7 @@ export class Compiler {
       case 'col': return this.ref(ast, env);
       case 'name': {
         const v = env.vars.get(lc(ast.name));
-        if (v) return this.varValue(v, ast.name);
+        if (v) return this.varValue(v, ast.name, env);
         if (this.isTable(ast, env)) return this.single(this.table(ast, env));
         throw semantic(`there is no variable ${ast.name}`);
       }
@@ -496,10 +598,32 @@ export class Compiler {
         // && and || on a constant do not look at the other side.
         if (o === 'and' && l.k === 'lit' && l.v === false) return ir.FALSE;
         if (o === 'or' && l.k === 'lit' && l.v === true) return ir.TRUE;
-        return ir.op(o, l, this.scalar(ast.r, env));
+        const r = this.scalar(ast.r, env);
+        // A MAXX or MINX of a text is a value of either kind: compared with a number as one (a text
+        // above every number); written in the query, not with a number that is no whole one or
+        // decimal (Power BI: MAXX(…) > 1E300 is its comparison error, [measure of it] > 1E300 true).
+        const open = (x, y) => x.dax === 'variant' || (x.decl === 'variant' && y.t !== 'double');
+        if (COMPARE.has(o) && ([l, r].some(x => x.calculationItem || x.t === 'variant') || open(l, r) || open(r, l)))
+          return ir.compareVariant(o, l, r);
+        if ((o === 'mul' || o === 'div') && (l.branchArithmetic || r.branchArithmetic)) return ir.branchArithmetic(o, l, r);
+        const date = t => t === 'date' || t === 'datetime';
+        // (daxDates: the dialects that write date_serial and serial_date: DuckDB and T-SQL.)
+        if (this.options.daxDates && o === 'sub' && date(l.t) && date(r.t)) {
+          return ir.fn('serial_date', [ir.op(o, l, r)], 'datetime');
+        }
+        if (this.options.daxDates && ['mul', 'div', 'pow'].includes(o) && (date(l.t) || date(r.t))) {
+          const number = v => date(v.t) ? ir.fn('date_serial', [v], 'double') : v;
+          return ir.op(o, number(l), number(r));
+        }
+        return ir.op(o, l, r);
       }
       case 'in': return this.inOp(ast, env);
-      case 'call': return this.call(ast, env);
+      case 'call': {
+        const x = this.call(ast, env);
+        return ast.fn === 'IF' && x.k === 'case' && x.t === 'double'
+          && [...x.w.map(([, v]) => v), x.e].some(v => v.t === 'decimal')
+          && [...x.w.map(([, v]) => v), x.e].some(v => ir.readsMeasure(v)) ? { ...x, branchArithmetic: true } : x;
+      }
       case 'table': return this.single(this.table(ast, env));
       case 'empty': return ir.BLANK;
       case 'row': throw semantic('a row (a, b) is only valid left of IN');
@@ -508,14 +632,42 @@ export class Compiler {
   }
 
   call(ast, env) {
+    const udf = this.functions?.get(ast.fn);
+    if (udf) {
+      if (ast.args.length !== udf.params.length) throw semantic(`${ast.fn} expects ${udf.params.length} arguments`);
+      const active = env.activeFunctions ?? [];
+      const vars = new Map(env.queryVarsTop), refs = new Map();
+      for (const [i, p] of udf.params.entries()) {
+        const arg = ast.args[i];
+        // EXPR (and a reference): the argument as written, evaluated where the parameter is used,
+        // in the context there, its names the caller's. TABLE: a table, as a VAR of one.
+        if (p.type === 'ANYREF' || p.type.endsWith('REF')) { refs.set(lc(p.name), arg); continue; }
+        if (p.mode === 'EXPR') { vars.set(lc(p.name), { ast: arg, env, lazy: true }); continue; }
+        if (p.type === 'TABLE') {
+          if (!this.isTable(arg, env)) throw semantic(`${ast.fn}: ${p.name} requires a table`);
+          vars.set(lc(p.name), { ast: arg, env });
+          continue;
+        }
+        if (this.isTable(arg, env)) throw semantic(`${ast.fn}: ${p.name} requires a scalar`);
+        let value = this.scalar(arg, env);
+        const type = { INT64: 'int', DOUBLE: 'double', DECIMAL: 'decimal', BOOLEAN: 'bool', STRING: 'string', DATETIME: 'datetime' }[p.type]
+          ?? (p.type === 'NUMERIC' && !ir.isNum(value.t) ? 'double' : null);
+        if (type && type !== value.t) value = ir.fn('cast', [value, ir.lit(type, 'string')], type, { strict: true });
+        vars.set(lc(p.name), { ast: arg, env, scalar: value });
+      }
+      if (active.includes(ast.fn)) throw semantic(`recursive function ${ast.fn}`);
+      // A reference (ANYREF, COLUMNREF, ...) is the name it is given, written in the body in its place.
+      const body = refs.size ? substitute(udf.e, refs) : udf.e;
+      return this.scalar(body, { ...env, vars, activeFunctions: [...active, ast.fn] });
+    }
     // CURRENTGROUP() is the table of one of GROUPBY's aggregations only.
     if (ast.args?.[0]?.k === 'call' && ast.args[0].fn === 'CURRENTGROUP' && !GROUPBY_AGGREGATES.has(ast.fn))
       throw semantic(`GROUPBY's expressions aggregate CURRENTGROUP() with ${[...GROUPBY_AGGREGATES].join(', ')}, not ${ast.fn}`);
-    const f = SCALAR.get(ast.fn);
+    const f = SCALAR.get(ast.fn) ?? SQL_SCALAR.get(ast.fn);
     if (f) { enough(ast); return f(this, ast.args, env, ast); }
     if (TABLE.has(ast.fn)) return this.single(this.table(ast, env));
     if (MODIFIERS.has(ast.fn)) throw semantic(`${ast.fn} can only be a filter argument of CALCULATE or CALCULATETABLE`);
-    throw unsupported(`function ${ast.fn}`);
+    throw refused(this, ast.fn, env) ?? unsupported(`function ${ast.fn}`);
   }
 
   // A table where a value is expected: its one value (blank when it has no row).
@@ -545,13 +697,15 @@ export class Compiler {
     const vars = new Map(env.vars);
     let e = { ...env, vars };
     for (const d of defs) {
+      keepFiltersVar(d);
       vars.set(lc(d.name), { ast: d.e, env: { ...e, vars: new Map(vars) } });
     }
     return e;
   }
 
   // A variable is compiled the first time it is named, where it was defined.
-  varValue(v, name) {
+  varValue(v, name, env) {
+    if (v.lazy) return this.scalar(v.ast, { ...env, vars: v.env.vars });
     if (this.isTable(v.ast, v.env)) {
       const t = this.varTable(v);
       return this.single(t);
@@ -569,7 +723,7 @@ export class Compiler {
       const t = this.table(v.ast, v.env);
       // A scan, or a value as a table, is cheap to write where it is used; anything else is
       // written once when nothing outside it varies.
-      v.table = t.k === 'scan' || t.k === 'onerow' || t.k === 'prefix' ? t : { k: 'shared', src: t, cols: t.cols, base: t.base };
+      v.table = t.k === 'scan' || t.k === 'onerow' || t.k === 'prefix' ? t : { k: 'shared', src: t, cols: t.cols, base: t.base, ...(t.whole ? { whole: { k: 'shared', src: t.whole, cols: t.whole.cols, base: t.whole.base } } : {}) };
     }
     return v.table;
   }
@@ -582,6 +736,7 @@ export class Compiler {
         const v = env.vars.get(lc(ast.name));
         if (v) {
           if (!this.isTable(v.ast, v.env)) throw semantic(`variable ${ast.name} is a value, not a table`);
+          if (v.lazy) return this.table(v.ast, { ...env, vars: v.env.vars });
           return this.varTable(v);
         }
         const qt = env.queryTables.get(lc(ast.name));
@@ -593,12 +748,13 @@ export class Compiler {
       }
       case 'var': return this.table(ast.body, this.withVars(ast.defs, env));
       case 'visualtable': return visualTable(this, ast, env);
+      case 'ir': return ast.ir;
       case 'call': {
         const f = TABLE.get(ast.fn);
         if (!f) {
           if (SCALAR.has(ast.fn)) throw semantic(`${ast.fn} returns a value, not a table`);
           if (MODIFIERS.has(ast.fn)) throw semantic(`${ast.fn} can only be a filter argument of CALCULATE`);
-          throw unsupported(`function ${ast.fn}`);
+          throw refused(this, ast.fn, env) ?? unsupported(`function ${ast.fn}`);
         }
         enough(ast);
         return f(this, ast.args, env, ast);
@@ -667,8 +823,10 @@ export class Compiler {
         // A filter on a date table's date removes the filters on the rest of that table. One
         // on a calculation group's name does not remove the one on its ordinal: grouped by
         // both, the row's ordinal stays, and the item applied follows the name (selection).
-        if (isDateKey(this.model, c)) for (const x of c.table.columns) replaced.add(x);
+        // A calendar's dates clear what the calendar says (f.clears), not the whole table.
+        if (!f.clears && isDateKey(this.model, c)) for (const x of c.table.columns) replaced.add(x);
       }
+      if (f.clears) for (const x of f.clears) replaced.add(x);
     }
     if (replaced.size) ctx = ctx.remove(c => replaced.has(c));
     for (const { filter: f } of filters) ctx = ctx.add(f);
@@ -703,7 +861,10 @@ export class Compiler {
       if (m) { enough(ast); return [m(this, ast.args, env, ast)].flat(); }
     }
     if (this.isTable(ast, env)) {
-      const f = this.tableFilter(this.table(ast, env), env.ctx);
+      const prev = this.asFilter;
+      this.asFilter = ast;
+      let f;
+      try { f = this.tableFilter(this.table(ast, env), env.ctx); } finally { this.asFilter = prev; }
       return [f].flat().filter(Boolean).map(filter => ({ kind: 'filter', filter, keep }));
     }
     return [{ kind: 'filter', filter: this.boolFilter(ast, env), keep }];
@@ -712,6 +873,7 @@ export class Compiler {
   // A table as a filter: on the columns it has lineage for. Rows of a model table filter its
   // expanded table.
   tableFilter(t, ctx) {
+    if (t.whole) t = t.whole;
     // A row of values is those values: binds, each guarded by its condition.
     if (t.k === 'onerow') return t.cols.map((c, i) => c.lineage && { kind: 'bind', cols: [c.lineage], val: t.vals[i], guard: t.cond }).filter(Boolean);
     // Values before a table: those values, and the table on its own columns.
@@ -729,6 +891,8 @@ export class Compiler {
       if (c.lineage && !cols.includes(c.lineage)) { cols.push(c.lineage); idx.push(i); }
     });
     if (!cols.length) return null;
+    // A calendar function's dates (functions/calendar.js) clear the calendar's columns.
+    if (t.calendarClears) return { kind: 'rel', cols, src: t, idx, base: null, clears: t.calendarClears, calendar: t.calendar };
     return { kind: 'rel', cols, src: t, idx, base: null };
   }
 
@@ -765,9 +929,23 @@ export class Compiler {
     }
     if (drop.size) ctx = ctx.remove(c => drop.has(c));
     // A SUMMARIZE group's rows (`group`, the filter its context transition adds besides its
-    // values) go with the iteration whose shadow is put back.
+    // values) widen with the iteration whose shadow is put back: the summarized table's rows
+    // that have the group's values in the columns left alone (functions/table.js summarize).
     const back = new Set([...by.keys()].map(s => s.row).filter(Boolean));
-    if (ctx.filters.some(f => back.has(f.group))) ctx = new Ctx(ctx.filters.filter(f => !back.has(f.group)), ctx.mods);
+    if (ctx.filters.some(f => back.has(f.group))) {
+      const done = new Set(), out = [];
+      for (const f of ctx.filters) {
+        if (!back.has(f.group)) { out.push(f); continue; }
+        if (done.has(f.group)) continue;
+        done.add(f.group);
+        out.push(...f.widen(c => drop.has(c)));
+      }
+      ctx = new Ctx(out, ctx.mods);
+    }
+    // The one-side rows an iterated model row reached (its expanded table's), with it (Power BI:
+    // adv-ctx-allselected-shadow-filter-all-table).
+    const reached = f => f.via && back.has(f.via) && (!target || f.cols.every(c => target.has?.(c) ?? [...target].includes(c)));
+    if (ctx.filters.some(reached)) ctx = new Ctx(ctx.filters.filter(f => !reached(f)), ctx.mods);
     for (const [s, on] of by) ctx = this.shadowFilter(ctx, s, on);
     return ctx;
   }
@@ -809,6 +987,13 @@ export class Compiler {
 
 const GROUPBY_AGGREGATES = new Set(['SUMX', 'AVERAGEX', 'MINX', 'MAXX', 'COUNTX', 'COUNTAX', 'PRODUCTX',
   'STDEVX.S', 'STDEVX.P', 'VARX.S', 'VARX.P']);
+// A variable that is KEEPFILTERS(...) itself: Power BI's error (visuals-between-slicer-keepfilters-
+// filter-all), KEEPFILTERS being a filter argument of CALCULATE or a table a function scans.
+function keepFiltersVar(d) {
+  if (d.e?.k === 'call' && d.e.fn === 'KEEPFILTERS')
+    throw semantic('KEEPFILTERS function can only be used as a top level filter argument of CALCULATE and CALCULATETABLE or with a table argument of a function performing a table scan.');
+}
+
 const BINOPS = { '+': 'add', '-': 'sub', '*': 'mul', '/': 'div', '^': 'pow', '&': 'concat', '=': 'eq', '==': 'eqs',
   '<>': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge', '&&': 'and', '||': 'or' };
 const COMPARE = new Set(['eq', 'eqs', 'ne', 'lt', 'le', 'gt', 'ge']);
@@ -816,6 +1001,14 @@ const COMPARE = new Set(['eq', 'eqs', 'ne', 'lt', 'le', 'gt', 'ge']);
 const isMarker = a => a?.k === 'marker';
 const MARKER_TYPES = { INTEGER: 'int', DOUBLE: 'double', STRING: 'string', BOOLEAN: 'bool', DATETIME: 'datetime' };
 const MARKER_TYPES_OK = new Set(['int', 'double', 'decimal', 'string', 'bool', 'datetime', 'date']);
+
+// `ast` with each name of `refs` replaced by its expression.
+function substitute(ast, refs) {
+  if (Array.isArray(ast)) return ast.map(x => substitute(x, refs));
+  if (!ast || typeof ast !== 'object') return ast;
+  if (ast.k === 'name' && refs.has(lc(ast.name))) return refs.get(lc(ast.name));
+  return Object.fromEntries(Object.entries(ast).map(([k, v]) => [k, substitute(v, refs)]));
+}
 
 function parse(text, what) {
   try { return parseExpression(text); } catch (e) {
@@ -837,13 +1030,18 @@ function valuesCtx(x) {
 
 // The model columns an expression names directly (not inside an aggregate or an iterator):
 // the columns of a boolean filter.
+// A whole number token: a BigInt past a double's exact range (and within 64 bits), so that a
+// neighbouring key is not the same number.
+const wholeOf = v => (Number.isSafeInteger(Number(v)) || BigInt(v) > 9223372036854775807n ? Number(v) : BigInt(v));
+
 // A call with fewer arguments than its function takes: DAX's error.
 function enough(ast) {
   const n = minArgs(ast.fn), got = (ast.args ?? []).filter(a => a && a.k !== 'empty').length;
+  if ((ast.args?.length ?? 0) > maxArgs(ast.fn)) throw semantic(`Too many arguments were passed to the ${ast.fn} function. The maximum argument count for the function is ${maxArgs(ast.fn)}.`);
   if ((ast.args?.length ?? 0) < n || got < Math.min(n, 1)) throw semantic(`Too few arguments were passed to the ${ast.fn} function. The minimum argument count for the function is ${n}.`);
 }
 
-const OPAQUE = new Set(['CALCULATE', 'CALCULATETABLE', 'FILTER', 'SUMX', 'AVERAGEX', 'MINX', 'MAXX', 'COUNTX', 'COUNTAX',
+const OPAQUE = new Set(['CALCULATE', 'CALCULATETABLE', 'FILTER', 'SUMX', 'AVERAGEX', 'MINX', 'MAXX', 'COUNTX', 'COUNTAX', 'XNPV', 'XIRR',
   'CONCATENATEX', 'PRODUCTX', 'MEDIANX', 'RANKX', 'RANK', 'ROWNUMBER', 'SUM', 'AVERAGE', 'AVERAGEA', 'MIN', 'MINA', 'MAX',
   'MAXA', 'COUNT', 'COUNTA', 'COUNTROWS', 'HASONEFILTER',
   'DISTINCTCOUNT', 'DISTINCTCOUNTNOBLANK', 'COUNTBLANK', 'VALUES', 'DISTINCT', 'ALL', 'SELECTEDVALUE', 'HASONEVALUE',
@@ -875,9 +1073,8 @@ const groupFilters = (g, ctx) => ctx.filters.filter(f => f.cols.some(c => c.tabl
 // so the measure is left as it is; nor does it meet one on the name: name "PY" with the
 // ordinal of another item still applies PY, though no row of the group's table has both.
 const itemFilters = (g, ctx) => groupFilters(g, ctx).filter(f => f.cols.includes(g.column));
-// DAX's =: text without regard to case.
-// Text by case, as the engine compares it: the item a filter selects is the one its SQL keeps.
-const sameValue = (a, b) => a === b;
+// Select the same items as the SQL predicate, folding only ASCII letters.
+const sameValue = (a, b) => a === b || (typeof a === 'string' && typeof b === 'string' && ir.asciiUpper(a) === ir.asciiUpper(b));
 
 // The value of an expression of constants (and of `col`, which gives a column's value), or
 // DYNAMIC (thrown) when it is not one this can work out.

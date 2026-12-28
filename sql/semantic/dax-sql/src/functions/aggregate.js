@@ -1,8 +1,9 @@
 // Aggregates and iterators, CALCULATE, and the functions that ask about the filter context.
 // An aggregate is { k:'agg' } over a table (a scan of the column's table, for SUM(T[c])).
-import * as ir from '../ir.js?v=865c03c';
-import { parseExpression } from '../parser.js?v=865c03c';
-import { semantic } from '../errors.js?v=865c03c';
+import * as ir from '../ir.js?v=e44b254';
+import { parseExpression } from '../parser.js?v=e44b254';
+import { semantic } from '../errors.js?v=e44b254';
+import { tableOfRef, wholeCluster } from './table.js?v=e44b254';
 
 const lc = s => String(s).toLowerCase();
 const numType = t => (t === 'int' || t === 'decimal' ? t : 'double');
@@ -14,13 +15,14 @@ function overColumn(c, ast, env, what) {
   return { src, row, arg: ir.col(row, col), col };
 }
 // SUMX(table, expr) and its kind: expr in a row context of the table.
-function overTable(c, args, env) {
+function overTable(c, args, env, blankSkipped = false) {
   // SUMX(CURRENTGROUP(), expr) inside GROUPBY: the rows of the group.
   if (args[0]?.k === 'call' && args[0].fn === 'CURRENTGROUP') {
     if (!env.currentGroup) throw semantic('CURRENTGROUP() is only valid inside GROUPBY');
     const { row } = env.currentGroup, inner = { ...env, rows: [...env.rows, row], currentGroup: null };
     return { src: { k: 'currentgroup', cols: row.cols }, row, arg: c.scalar(args[1], inner), inner };
   }
+  env = blankSkipped ? wholeCluster(c, args[0], args[1], 'x', env) ?? env : env;
   const src = c.table(args[0], env), row = ir.rowOf(src);
   const inner = c.iter(env, row);
   return { src, row, arg: c.scalar(args[1], inner), inner };
@@ -28,13 +30,103 @@ function overTable(c, args, env) {
 
 const column = (fn, type) => (c, args, env) => {
   const { src, row, arg } = overColumn(c, args[0], env);
-  return ir.agg(fn, src, row, arg, type(arg.t));
+  return sample(fn, src, row, arg, ir.agg(fn, src, row, arg, type(arg.t)));
 };
+// A sample's variance or deviation (VAR.S, STDEV.S and their X forms) of one value divides by
+// zero: Power BI's error (adv-fn-var-small-s, adv-fn-stdev-small-s); of none it is blank. Of
+// fixed decimals, one IFERROR does not catch (Power BI: VAR.S of Sales[Amount] over one row
+// escapes it whatever the filter, of Sales[Qty] it is caught: adv-fn-var-one-*).
+function sample(fn, src, row, arg, x) {
+  if (fn !== 'var_s' && fn !== 'stdev_s') return x;
+  const one = ir.op('eq', ir.agg('count', src, row, arg, 'int'), ir.lit(1));
+  const error = ir.fn('error', [ir.lit('A division by zero has been encountered.', 'string')], x.t);
+  return ir.kase([[one, arg.t === 'decimal' ? { ...error, escapes: true } : error]], x, x.t);
+}
 // MINX and MAXX of text are text, but a measure of them is declared a variant (`decl`: the
 // type a measure of the expression has, where it is not the expression's; see measureRef).
+// SUMX(FILTER(t, t[x] >= outer[x]), t[y]) in a row of t itself (ADDCOLUMNS(t, ...)): the running
+// sum of y in t ordered by x descending, the rows tied with the row's x in (<= : ascending). One
+// window over t, read at the row's x, not every row of t against every other.
+// SUMX(WINDOW(1, ABS, 0, REL, rel, ORDERBY(...)), rel[c]) at one current row: the running sum of
+// c in the window's order, one window SUM over the numbered rows read at the current row, not each
+// row's prefix summed (quadratic: tpcds adv-r2-pareto-customers-80-window timed out at SF1). The
+// order is the numbering's, every column breaking ties: a row of its own (DAX refuses a relation
+// with duplicate rows), so the frame is the rows up to the current one.
+function windowRun(src, row, arg) {
+  const constInt = x => (x?.k === 'lit' && Number.isInteger(x.v) ? x.v
+    : x?.k === 'op' && x.op === 'neg' && x.a[0]?.k === 'lit' && Number.isInteger(x.a[0].v) ? -x.a[0].v : null);
+  if (src.k !== 'window' || src.unbound || arg.k !== 'col' || arg.row !== row || typeof arg.ref !== 'number') return null;
+  if (src.match.length !== src.rel.cols.length || !ir.isNum(arg.t)) return null;
+  let frame = null;
+  if (src.fn === 'window') {
+    const f = constInt(src.from), to = constInt(src.to);
+    if (f == null || to == null) return null;
+    if (src.fromAbs && !src.toAbs && f === 1 && to === 0) frame = null;
+    else if (!src.fromAbs && !src.toAbs && f <= to) frame = { type: 'rows', start: f, end: to };
+    else return null;
+  } else if (src.fn === 'offset') {
+    const d = constInt(src.delta);
+    if (d == null) return null;
+    frame = { type: 'rows', start: d, end: d };
+  } else return null;
+  const t = arg.t === 'int' ? 'int' : arg.t === 'decimal' ? 'decimal' : 'double';
+  const runs = { ...src, fn: 'running', runArg: arg.ref, ...(frame ? { frame } : {}), cols: [...src.cols.map(x => ({ ...x })), { name: 'run', lineage: null, t }] };
+  const r = ir.rowOf(runs, 'table');
+  return ir.agg('max', runs, r, ir.col(r, src.cols.length), t);
+}
+function runningSum(c, env, src, row, arg) {
+  if (src.k !== 'filter' || arg.k !== 'col' || arg.row !== row || typeof arg.ref !== 'number') return null;
+  const p = src.pred;
+  if (p?.k !== 'op' || !['ge', 'le', 'gt', 'lt'].includes(p.op)) return null;
+  const [a, b] = p.a, inner = v => v.k === 'col' && v.row === src.row && typeof v.ref === 'number';
+  const outerOf = v => v.k === 'col' && typeof v.ref === 'number' && env.rows.find(r => r === v.row && r.src === src.src);
+  let op = p.op, on, outer;
+  if (inner(a) && outerOf(b)) { on = a.ref; outer = b; } else if (inner(b) && outerOf(a)) { on = b.ref; outer = a; op = { ge: 'le', le: 'ge', gt: 'lt', lt: 'gt' }[op]; } else return null;
+  if (outer.ref !== on || (op !== 'ge' && op !== 'le')) return null;
+  const S = src.src, t = arg.t === 'int' ? 'int' : arg.t === 'decimal' ? 'decimal' : 'double';
+  const runs = { k: 'runsum', src: S, on, arg: arg.ref, desc: op === 'ge', cols: [...S.cols.map(x => ({ ...x })), { name: 'run', lineage: null, t }], base: null };
+  // Read at the row's value, a blank as 0 as the comparison has it.
+  const r = ir.rowOf(runs, 'table'), z = v => ir.fn('coalesce', [v, ir.lit(0)], v.t, { nn: true });
+  const at = ir.filter(runs, r, ir.op('eq', z(ir.col(r, on)), z(outer)));
+  const ar = ir.rowOf(at, 'table');
+  return ir.agg('max', at, ar, ir.col(ar, S.cols.length), t);
+}
+// A value of mixed kinds (an IF of a number or a text, a measure declared a variant, a calculation
+// item's value) counts only its numbers in SUMX, AVERAGEX, COUNTX, MINX and MAXX: of texts alone
+// they are blank. MINX and MAXX with their variant argument TRUE compare every value, a number
+// before a text. SUMX and AVERAGEX of a text that is no variant are DAX's error (Power BI:
+// contoso and patterns variant-*; blind20261207-0007, the Name item's text in MINX, and -0033).
+const NUMBERS_ONLY = { sum: 'SUMX', avg: 'AVERAGEX', count: 'COUNTX', min: 'MINX', max: 'MAXX' };
+const mixed = x => x.t === 'variant' || x.dax === 'variant' || !!x.calculationItem;
+const constTrue = a => a && (a.k === 'bool' ? a.v : a.k === 'call' && !a.args.length ? a.fn === 'TRUE' : a.k === 'num' ? Number(a.v) !== 0 : null);
+function numbersOnly(fn, src, row, arg, type, variantArg) {
+  if (arg.t === 'string') {
+    if (variantArg && (fn === 'min' || fn === 'max')) return null;
+    return ir.lit(null, type(fn === 'count' ? 'int' : 'double'));
+  }
+  if (arg.t !== 'variant') return null;
+  const num = ir.fn('variant_number', [arg], 'double');
+  if (!variantArg || (fn !== 'min' && fn !== 'max')) return ir.agg(fn, src, row, num, type('double'));
+  // Every value: a number before a text, so MINX's least is a number when there is one, MAXX's
+  // greatest a text.
+  const text = ir.fn('variant_text', [arg], 'string');
+  const n = ir.agg(fn, src, row, num, 'double'), s = ir.agg(fn, src, row, text, 'string');
+  const [first, second] = fn === 'min' ? [n, s] : [s, n];
+  return ir.kase([[ir.op('not', ir.fn('isblank', [first], 'bool', { nn: true })), first]], second, 'variant');
+}
 const iterator = (fn, type) => (c, args, env) => {
-  const { src, row, arg } = overTable(c, args, env);
-  const x = ir.agg(fn, src, row, arg, type(arg.t));
+  // (A sum, count, least or greatest of a context transition skips its blanks: wholeCluster.)
+  const { src, row, arg } = overTable(c, args, env, ['sum', 'count', 'min', 'max'].includes(fn));
+  if (NUMBERS_ONLY[fn] && mixed(arg)) {
+    const x = numbersOnly(fn, src, row, arg, type, constTrue(args[2]));
+    if (x) return x;
+  } else if ((fn === 'sum' || fn === 'avg') && arg.t === 'string') {
+    throw semantic(`The function ${NUMBERS_ONLY[fn]} cannot work with values of type String.`);
+  }
+  if (fn === 'sum') { const run = runningSum(c, env, src, row, arg) ?? windowRun(src, row, arg); if (run) return run; }
+  // A sum of logicals is DAX's error (TRUE + TRUE is 2, but not SUMX of them).
+  if (fn === 'sum' && arg.t === 'bool') throw semantic('The function SUMX cannot work with values of type Boolean');
+  const x = sample(fn, src, row, arg, ir.agg(fn, src, row, arg, type(arg.t)));
   return (fn === 'min' || fn === 'max') && arg.t === 'string' ? { ...x, decl: 'variant' } : x;
 };
 const same = t => t, num = t => numType(t), dbl = () => 'double', int = () => 'int';
@@ -73,20 +165,48 @@ function minMax(fn) {
       // compare equal, the one that is not blank (MAX(BLANK(), 0) is 0).
       const a = c.scalar(args[0], env), b = c.scalar(args[1], env), t = ir.unify([a.t, b.t]);
       const op = fn === 'max' ? 'gt' : 'lt';
-      return ir.kase([[ir.op(op, a, b), a], [ir.op(op, b, a), b]], ir.fn('coalesce', [a, b], t), t);
+      const pick = ir.kase([[ir.op(op, a, b), a], [ir.op(op, b, a), b]], ir.fn('coalesce', [a, b], t), t);
+      // A number and a date, neither blank: the number, the date its serial (patterns
+      // blind20261205-0004: MAX(a sum, a date) is 44788 where the date wins); a blank and a date: the date.
+      const date = x => x.t === 'datetime' || x.t === 'date';
+      if (!((date(a) && ir.isNum(b.t)) || (ir.isNum(a.t) && date(b)))) {
+        // A decimal number and a whole or fixed decimal one: the value is the one not blank, of
+        // its own kind, where the other is blank (ir.kindOf); a value of either kind (`varies`), as
+        // a column sorted too, where an IF's is of its one type.
+        const ka = ir.kindOf(a), kb = ir.kindOf(b);
+        if (ka == null || kb == null || t !== 'double' || (ka.k === 'lit' && kb.k === 'lit' && ka.v === kb.v)) return pick;
+        const blank = x => ir.fn('isblank', [x], 'bool', { nn: true });
+        return { ...pick, kinds: ir.kase([[blank(a), kb], [blank(b), ka]], ir.kindOf({ t }), 'int'), varies: true };
+      }
+      const n = x => (date(x) ? ir.fn('date_serial', [x], 'double') : x);
+      const na = n(a), nb = n(b);
+      const both = ir.op('and', ir.op('not', ir.fn('isblank', [a], 'bool', { nn: true })), ir.op('not', ir.fn('isblank', [b], 'bool', { nn: true })));
+      return ir.kase([[both, ir.kase([[ir.op(op, na, nb), na]], nb, 'double')]], pick, 'variant');
     }
     return column(fn, same)(c, args, env);
   };
 }
 
+// MINA and MAXA read a logical as a number (TRUE is 1, FALSE 0): their result is one.
+const minMaxA = fn => (c, args, env) => {
+  const { src, row, arg } = overColumn(c, args[0], env);
+  if (arg.t !== 'bool') return ir.agg(fn, src, row, arg, arg.t);
+  return ir.agg(fn, src, row, ir.fn('cast', [arg, ir.lit('int', 'string')], 'int', { strict: true }), 'int');
+};
+
 function concatenateX(c, args, env) {
   const { src, row, arg, inner } = overTable(c, args, env);
-  const delim = args[2] && args[2].k !== 'empty' ? c.scalar(args[2], env) : ir.lit('', 'string');
+  // (A blank delimiter is none: Power BI joins the values with nothing between them.)
+  const d0 = args[2] && args[2].k !== 'empty' ? c.scalar(args[2], env) : null;
+  const delim = !d0 || (d0.k === 'lit' && d0.v == null) ? ir.lit('', 'string') : d0;
   const order = [];
   for (let i = 3; i < args.length; i += 2) {
     const d = args[i + 1];
     order.push({ expr: c.scalar(args[i], inner), desc: !!d && isDesc(d, false) });
   }
+  // Values tied in the order (or with no order) joined in the order of the values, the same
+  // from one run to the next.
+  if (arg.k !== 'lit') order.push({ expr: arg, desc: false });
   const node = ir.agg('concat', src, row, arg, 'string', [delim]);
   node.order = order;
   return node;
@@ -127,7 +247,9 @@ function medianX(c, args, env) {
 // SF1 parted on 79 groups of tpcds fuzz-0013 so).
 const average = make => (c, args, env) => {
   const x = make('avg', dbl)(c, args, env);
-  if (x.arg.t !== 'decimal') return x;
+  // Of dates: the average of their serial numbers (a time-only column's is a fraction of a day).
+  if (x.arg && (x.arg.t === 'datetime' || x.arg.t === 'date')) return { ...x, arg: ir.fn('date_serial', [x.arg], 'double', { strict: true }) };
+  if (x.arg?.t !== 'decimal') return x;
   return ir.op('div', { ...x, fn: 'sum', t: 'decimal' }, { ...x, fn: 'count', t: 'int' });
 };
 
@@ -137,8 +259,13 @@ function calculate(c, args, env) {
   if (!args.length) throw semantic('CALCULATE needs an expression');
   if (env.boolFilter) throw semantic('a True/False filter of CALCULATE cannot use CALCULATE: it has to be FILTER over a table');
   const ctx = c.calculateCtx(args.slice(1), env);
-  // Inside CALCULATE the row contexts are filters now: no row context is left.
-  return c.scalar(args[0], { ...env, ctx, rows: [], grouped: c.scopeIn(env.grouped, ctx) });
+  // Inside CALCULATE the row contexts are filters now: no row context is left. The columns of a
+  // table of values iterated are grouped by there, as in a measure's context transition
+  // (ISINSCOPE: patterns blind20261206x47653105119-0053, a measure under CALCULATE in MAXX over
+  // VALUES('Date'[Year]) in ADDCOLUMNS over subcategories).
+  const iterated = env.rows.filter(r => r.kind !== 'scan').flatMap(r => r.cols.map(x => x.lineage).filter(Boolean));
+  const grouped = iterated.length ? new Set([...(env.grouped ?? []), ...iterated]) : env.grouped;
+  return c.scalar(args[0], { ...env, ctx, rows: [], grouped: c.scopeIn(grouped, ctx) });
 }
 
 // A column or a table argument -> the model columns it names.
@@ -215,9 +342,16 @@ function lookupValue(c, args, env) {
     const s = c.modelColumn(args[i], env), v = c.scalar(args[i + 1], env);
     ctx = ctx.add({ kind: 'bind', cols: [s], val: v });
   }
-  const alt = i < args.length && args[i].k !== 'empty' ? c.scalar(args[i], env) : ir.BLANK;
+  const given = i < args.length && args[i].k !== 'empty';
+  const alt = given ? c.scalar(args[i], env) : ir.BLANK;
   const src = c.scan(result.table, ctx), row = ir.rowOf(src), value = ir.col(row, result);
-  return ir.kase([[ir.agg('hasone', src, row, value, 'bool'), ir.agg('min', src, row, value, value.t)]], alt);
+  const one = [ir.agg('hasone', src, row, value, 'bool'), ir.agg('min', src, row, value, value.t)];
+  if (given) return ir.kase([one], alt);
+  // No alternate: rows of several values are Power BI's error (adv-fn-lookupvalue-many-error); no
+  // row is a blank.
+  const several = ir.op('gt', ir.agg('countrows', src, row, null, 'int'), ir.lit(0));
+  const fail = ir.fn('error', [ir.lit(`A table of multiple values was supplied where a single value was expected for column '${result.table.name}'[${result.name}].`, 'string')], value.t);
+  return ir.kase([one, [several, fail]], ir.BLANK);
 }
 
 // RELATED follows the active relationships, whichever way they filter, but not one CROSSFILTER
@@ -265,15 +399,52 @@ function rankX(c, args, env) {
   // An expression that reads nothing of the row (no column of it, no measure, whose context
   // transition would): the same value at every row, the value ranked among them: 1.
   if (!(args[2] && args[2].k !== 'empty') && !ir.freeRows(over.arg).has(row.id)) return ir.lit(1);
-  const arg = same(over.arg);
+  const subtotal = hierarchyRank(c, args, env, over);
+  if (subtotal) return subtotal;
+  const arg = same(c.sortGuard(over.arg));
   const value = same(args[2] && args[2].k !== 'empty' ? c.scalar(args[2], env) : c.scalar(args[1], env));
   const desc = isDesc(args[3], true);
   const dense = args[4] && args[4].k === 'name' && args[4].name.toUpperCase() === 'DENSE';
-  const ahead = ir.op(desc ? 'gt' : 'lt', arg, value);
-  const fallback = rankCount(arg, value, src, row, ahead, dense);
+  // Text ranks a blank before "" (Power BI's): they compare equal, but are two values.
+  const text = arg.t === 'string' && value.t === 'string';
+  const blankOf = x => ir.fn('isblank', [x], 'bool', { nn: true }), empty = x => ir.op('and', ir.op('not', blankOf(x)), ir.op('eq', x, ir.lit('', 'string')));
+  // A number ranked among texts: every text after a number, as DAX sorts (Power BI: a measure's
+  // value ranked among the Metric parameter's names is 4th of 3, adv-fe-fp-metric-rankx-across-metrics).
+  const numAmongText = arg.t === 'string' && ir.isNum(value.t);
+  const ahead = numAmongText ? (desc ? ir.op('not', blankOf(arg)) : ir.lit(false, 'bool'))
+    : !text ? ir.op(desc ? 'gt' : 'lt', arg, value)
+    : ir.op('or', ir.op(desc ? 'gt' : 'lt', arg, value), desc ? ir.op('and', empty(arg), blankOf(value)) : ir.op('and', blankOf(arg), empty(value)));
+  const fallback = rankCount(arg, value, src, row, ahead, dense, text);
+  if (numAmongText) return fallback;
   const w = byWindow(c, args, env);
   if (w) return { k: 'rankw', ...w, expr: value, all: src, desc, dense, fallback, t: 'int', nn: true };
   return pruned(c, args, env, value, desc, dense, same, src, row) ?? fallback;
+}
+
+// At a matrix subtotal the current additive measure is rolled up from its children;
+// ALLSELECTED evaluates each candidate directly at the parent grain. Those are two
+// different binary64 reductions, not the identical sum that `same` protects.
+function hierarchyRank(c, args, env, { src, row, arg }) {
+  const col = args[0]?.args?.[0];
+  if (!env.hierarchy?.size || args[0].fn !== 'ALLSELECTED' ||
+      args[0].args.length !== 1 || col.k !== 'col' || !col.table || (args[2] && args[2].k !== 'empty')) return null;
+  const child = env.hierarchy.get(c.model.findColumn(col.table, col.name));
+  if (!child || arg.k !== 'agg' || arg.fn !== 'sum' || arg.src.k !== 'scan' || arg.t !== 'double') return null;
+  const fact = arg.src.table;
+  if (!c.model.expand(fact, c.model.state(env.ctx.mods)).has(child.table.name)) return null;
+  const children = ir.values(child.table, env.ctx, [child], (t, ctx) => c.scan(t, ctx), c.blankRowRels(child.table).length > 0);
+  const r = ir.rowOf(children, 'table'), leaf = c.scalar(args[1], c.iter(env, r));
+  if (leaf.k !== 'agg' || leaf.fn !== 'sum' || leaf.src.table !== fact || !ir.freeRows(leaf).has(r.id)) return null;
+  const visible = k => !k.expr && !k.query && !c.model.isHidden(k);
+  const keys = fact.keys?.every(visible) ? fact.keys : fact.key && visible(fact.key) ? [fact.key] : fact.columns.filter(visible);
+  if (!keys.length) return null;
+  const stable = sum => ({ ...sum, fn: 'ordered_sum', order: keys.map(k => ({ expr: ir.col(sum.row, k), desc: false })) });
+  const candidate = stable(arg);
+  const current = ir.agg('ordered_sum', children, r, stable(leaf), 'double');
+  current.order = [{ expr: ir.col(r, 0), desc: false }];
+  const ahead = ir.op(isDesc(args[3], true) ? 'gt' : 'lt', candidate, current);
+  const dense = args[4]?.k === 'name' && args[4].name.toUpperCase() === 'DENSE';
+  return rankCount(candidate, current, src, row, ahead, dense);
 }
 
 // RANKX(ALL(T[c]), e) where e is blank whenever T has no rows (blankWithout): a value of T[c] that
@@ -383,23 +554,26 @@ function byWindow(c, args, env) {
   return { keyRow: kr, key: on[0].val.ref };
 }
 
-function rankCount(arg, value, src, row, ahead, dense) {
+function rankCount(arg, value, src, row, ahead, dense, text = false) {
   if (!dense) return ir.op('add', ir.agg('count0', src, row, ir.kase([[ahead, ir.lit(1)]], ir.BLANK, 'int'), 'int'), ir.lit(1));
   // DENSE: the distinct values ahead. RANKX compares a blank as its type's default (0, ""),
   // so a blank and the default are one value: the other values ahead counted apart, and one
   // more when a blank or the default is ahead (ascending, it is ahead of every positive
   // value), though a distinct count of SQL would leave the blank out.
-  const isDefault = ir.op('eq', arg, ir.BLANK);
+  // (Text: a blank only, "" a value of its own.)
+  const isDefault = text ? ir.fn('isblank', [arg], 'bool', { nn: true }) : ir.op('eq', arg, ir.BLANK);
   const distinct = ir.agg('dcount0', src, row, ir.kase([[ir.op('and', ahead, ir.op('not', isDefault)), arg]], ir.BLANK, arg.t), 'int');
   const defaultAhead = ir.agg('count0', src, row, ir.kase([[ir.op('and', ahead, isDefault), ir.lit(1)]], ir.BLANK, 'int'), 'int');
   const blank = ir.kase([[ir.op('gt', defaultAhead, ir.lit(0)), ir.lit(1)]], ir.lit(0), 'int');
   return ir.op('add', ir.op('add', distinct, blank), ir.lit(1));
 }
 
+// CONTAINS matches each value as == does: a blank only a blank (Power BI: CONTAINS({0}, [Value],
+// BLANK()) is false).
 function contains(c, args, env) {
   const src = c.table(args[0], env), row = ir.rowOf(src), inner = c.iter(env, row);
   let pred = ir.TRUE;
-  for (let i = 1; i + 1 < args.length; i += 2) pred = ir.op('and', pred, ir.op('eq', c.scalar(args[i], inner), c.scalar(args[i + 1], env)));
+  for (let i = 1; i + 1 < args.length; i += 2) pred = ir.op('and', pred, ir.op('eqs', c.scalar(args[i], inner), c.scalar(args[i + 1], env)));
   return ir.exists(ir.filter(src, row, pred));
 }
 function containsRow(c, args, env) {
@@ -416,16 +590,33 @@ function inItem(env, fn) {
   if (!env.cg) throw semantic(`${fn}() is only valid in a calculation item`);
   return env.cg.measure;
 }
-function selectedMeasureName(c, args, env) { return ir.lit(inItem(env, 'SELECTEDMEASURENAME').name, 'string'); }
+// Outside a calculation item, in a measure: SELECTEDMEASURENAME() is that measure's name,
+// ISSELECTEDMEASURE FALSE, SELECTEDMEASUREFORMATSTRING() blank (Power BI's answers:
+// adv-ctx-selectedmeasurename-outside-item).
+const outside = env => !env.cg && env.stack.length > 0;
+function selectedMeasureName(c, args, env) {
+  if (outside(env)) return ir.lit(env.stack.at(-1).name, 'string');
+  return ir.lit(inItem(env, 'SELECTEDMEASURENAME').name, 'string');
+}
+// The measure's format string: its dynamic one (its DAX, in the context here, SELECTEDMEASURE()
+// in it the measure), else its static one.
 function selectedMeasureFormat(c, args, env) {
-  const f = inItem(env, 'SELECTEDMEASUREFORMATSTRING').formatString;
-  return f == null ? ir.BLANK : ir.lit(f, 'string');
+  if (outside(env)) return ir.BLANK;
+  const m = inItem(env, 'SELECTEDMEASUREFORMATSTRING');
+  if (m.formatExpression) {
+    m.formatAst ??= parseExpression(m.formatExpression);
+    return c.scalar(m.formatAst, { ...env, vars: new Map() });
+  }
+  return m.formatString == null ? ir.BLANK : ir.lit(m.formatString, 'string');
 }
 function isSelectedMeasure(c, args, env) {
+  if (outside(env)) return ir.lit(false);
   const m = inItem(env, 'ISSELECTEDMEASURE');
   return ir.lit(args.some(a => a.k === 'col' && lc(a.name) === lc(m.name)));
 }
 function nameOf(c, args) {
+  // NAMEOF(TABLEOF(x)): the table's name, quoted.
+  if (args[0]?.k === 'call' && args[0].fn === 'TABLEOF' && args[0].args.length === 1) return ir.lit(`'${tableOfRef(c, args[0].args[0], 'TABLEOF').name}'`, 'string');
   if (args[0]?.k !== 'col') throw semantic('NAMEOF takes a column or a measure');
   return ir.lit(c.model.nameOf(args[0]), 'string');
 }
@@ -436,11 +627,14 @@ export const scalar = {
   SUM: column('sum', num), AVERAGE: average(column), MIN: minMax('min'), MAX: minMax('max'),
   COUNT: column('count', int), COUNTA: column('count', int), COUNTBLANK: column('countblank', int),
   DISTINCTCOUNT: distinctCount, DISTINCTCOUNTNOBLANK: column('dcountnb', int),
-  PRODUCT: column('product', num), MEDIAN: column('median', dbl),
+  // Exact in VertiPaq (Power BI's answers: a blank not counted, no row a blank).
+  APPROXIMATEDISTINCTCOUNT: column('dcountnb', int),
+  // A number of any kind (Power BI: PRODUCT of a whole number column is 239.99999999999997).
+  PRODUCT: column('product', dbl), MEDIAN: column('median', dbl),
   'STDEV.S': column('stdev_s', dbl), 'STDEV.P': column('stdev_p', dbl), 'VAR.S': column('var_s', dbl), 'VAR.P': column('var_p', dbl),
-  MINA: minMax('min'), MAXA: minMax('max'), AVERAGEA: average(column),
+  MINA: minMaxA('min'), MAXA: minMaxA('max'), AVERAGEA: average(column),
   SUMX: iterator('sum', num), AVERAGEX: average(iterator), MINX: iterator('min', same), MAXX: iterator('max', same),
-  COUNTX: iterator('count', int), COUNTAX: iterator('count', int), PRODUCTX: iterator('product', num), MEDIANX: medianX,
+  COUNTX: iterator('count', int), COUNTAX: iterator('count', int), PRODUCTX: iterator('product', dbl), MEDIANX: medianX,
   'STDEVX.S': iterator('stdev_s', dbl), 'STDEVX.P': iterator('stdev_p', dbl), 'VARX.S': iterator('var_s', dbl), 'VARX.P': iterator('var_p', dbl),
   'PERCENTILE.INC': percentile('pct_inc', false), 'PERCENTILE.EXC': percentile('pct_exc', false),
   'PERCENTILEX.INC': percentile('pct_inc', true), 'PERCENTILEX.EXC': percentile('pct_exc', true),

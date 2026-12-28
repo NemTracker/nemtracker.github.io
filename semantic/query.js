@@ -48,8 +48,8 @@
 // front_end/clients/fabric_apps/powerbi_vertipaq) gets the query's DAX as it is: no views, no SQL.
 // =============================================================================
 
-import { createCompiler } from './dax-sql/src/index.js?v=865c03c';
-import { ossieToTmsl, ossieToModel } from './dax-sql/formats/ossie.js?v=865c03c';
+import { createCompiler } from './dax-sql/src/index.js?v=e44b254';
+import { ossieToTmsl, ossieToModel } from './dax-sql/formats/ossie.js?v=e44b254';
 
 // The model, fetched next to this file, with this file's ?v= (the Fabric build's cache-buster).
 const OSSIE = await (await fetch(new URL('./ossie.json' + new URL(import.meta.url).search, import.meta.url))).json();
@@ -169,7 +169,9 @@ export function toDax(q) {
 // DAX -> SQL
 // =============================================================================
 
-const COMPILER = createCompiler(ossieToModel(OSSIE), { tableSource: t => `v_${t.name}`, assumeIntegrity: true, castOutput: false });
+// mixedCase false: no key is another in other letters' case (dbt's relationships tests and
+// assert_dim_duid_one_spelling), so text keys are joined as stored.
+const COMPILER = createCompiler(ossieToModel(OSSIE), { tableSource: t => `v_${t.name}`, assumeIntegrity: true, mixedCase: () => false, castOutput: false });
 
 // A DAX query as SQL. The same text is translated once.
 const _translated = new Map();

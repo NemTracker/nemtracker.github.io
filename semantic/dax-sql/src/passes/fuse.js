@@ -6,8 +6,8 @@
 //
 // where R and R' are the same relation (the same operators over the same tables, up to their
 // columns' ids): one γ_key aggs₁ aggs₂(R) instead, read by both.
-import * as P from '../plan.js?v=865c03c';
-import { kids, scalarsOf, mapKids } from './decorrelate.js?v=865c03c';
+import * as P from '../plan.js?v=e44b254';
+import { kids, scalarsOf, mapKids } from './decorrelate.js?v=e44b254';
 
 export function fuse(root) {
   for (const d of root.defs ?? []) d.rel = F(d.rel);
@@ -30,7 +30,7 @@ function F(r) {
 function measureJoin(r) {
   if (r.k !== 'project' || r.src.k !== 'join' || r.src.kind !== 'left') return null;
   const g = r.src.right;
-  if (g.k !== 'aggregate' || !g.keys.length) return null;
+  if (g.k !== 'aggregate' || !g.keys.length || g.sets) return null;
   const on = conjuncts(r.src.on);
   if (on.length !== g.keys.length) return null;
   const outer = [], ops = [];
@@ -82,9 +82,10 @@ const same = (x, y) => text(x, new Map()) === text(y, new Map());
 export function canon(rel, deep = false, around = null) {
   const ids = new Map(around ?? []), cols = [];
   ids.deep = deep;
+  let local = 0;
   const number = r => {
     for (const k of kids(r)) number(k);
-    for (const c of r.cols) if (!ids.has(c)) { ids.set(c, ids.size); cols.push(c); }
+    for (const c of r.cols) if (!ids.has(c)) { ids.set(c, around ? `e${local++}` : local++); cols.push(c); }
   };
   number(rel);
   const parts = [];
@@ -96,17 +97,29 @@ export function canon(rel, deep = false, around = null) {
   return { key: parts.join(';'), cols, ids };
 }
 
-let defIds = new WeakMap(), nextDef = 0;
+const relKeys = new WeakMap();
+function hash64(s) {
+  let h1 = 0x811c9dc5, h2 = 5381;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+  }
+  return `${h1.toString(36)}_${h2.toString(36)}`;
+}
 function nodeText(r, ids) {
   const S = x => text(x, ids);
   switch (r.k) {
-    case 'scan': return `${r.table.name}`;
-    case 'shared': { if (!defIds.has(r.def)) defIds.set(r.def, nextDef++); return `v${defIds.get(r.def)}`; }
+    case 'scan': return `${r.table.name}|${r.cols.map(c => c.lineage?.source ?? c.name).join(',')}`;
+    case 'shared': {
+      if (!relKeys.has(r.def.rel)) relKeys.set(r.def.rel, hash64(canon(r.def.rel, true).key));
+      return `v(${relKeys.get(r.def.rel)}|${r.picks.map(c => r.def.rel.cols.indexOf(c)).join(',')})`;
+    }
     case 'join': return `${r.kind}|${r.on ? S(r.on) : ''}`;
     case 'apply': return `${r.outer}`;
     case 'union': return r.picks.map(p => p.map(c => ids.get(c)).join(',')).join('/');
-    case 'aggregate': return `${r.keys.map(k => S(k.expr)).join(',')}|${r.aggs.map(a => `${a.fn}(${a.arg ? S(a.arg) : ''})${JSON.stringify({ ...a.extra, delim: a.extra?.delim && S(a.extra.delim), k: a.extra?.k && S(a.extra.k), order: a.extra?.order?.map(o => `${S(o.expr)} ${o.desc}`) })}`).join(',')}`;
-    case 'window': return `${r.part.map(S).join(',')}|${r.fns.map(f => `${f.fn}(${f.order.map(o => `${S(o.expr)} ${o.desc} ${o.mode} ${o.blanks} ${o.t}`).join(',')})`).join(',')}`;
+    case 'aggregate': return `${r.keys.map(k => S(k.expr)).join(',')}|${r.sets ? JSON.stringify(r.sets) : ''}|${r.aggs.map(a => `${a.fn}(${a.arg ? S(a.arg) : ''})${JSON.stringify({ ...a.extra, delim: a.extra?.delim && S(a.extra.delim), k: a.extra?.k && S(a.extra.k), order: a.extra?.order?.map(o => `${S(o.expr)} ${o.desc}`) })}`).join(',')}`;
+    case 'window': return `${r.part.map(S).join(',')}|${r.fns.map(f => `${f.fn}(${(f.a ?? []).map(S).join(',')}|${f.order.map(o => `${S(o.expr)} ${o.desc} ${o.mode} ${o.blanks} ${o.t}`).join(',')}|${f.frame ? `${f.frame.type}:${f.frame.start}:${f.frame.end}` : ''})`).join(',')}`;
     case 'values': return `${r.cols.map(c => c.t).join(',')}|${r.rows.map(row => row.map(S).join(',')).join('/')}`;
     case 'series': return `${S(r.start)},${S(r.end)},${S(r.step)},${r.t}`;
   }
@@ -118,7 +131,7 @@ export function text(x, ids) {
   const S = y => text(y, ids);
   switch (x.k) {
     case 'ref': return ids.has(x.col) ? `#${ids.get(x.col)}` : `@${x.col.id}`;
-    case 'lit': return `${x.t}:${JSON.stringify(x.v)}`;
+    case 'lit': return `${x.t}:${typeof x.v === 'bigint' ? `${x.v}n` : JSON.stringify(x.v)}`;
     case 'param': return `param:${x.t}:${x.v}`;
     case 'op': return `${x.op}(${x.a.map(S).join(',')})`;
     case 'fn': return `${x.name}(${x.a.map(S).join(',')})`;

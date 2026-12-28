@@ -2,13 +2,13 @@
 // (planSql { unnest: true }) using standard Spark SQL syntax (backtick identifiers, STRING/DOUBLE,
 // <=>, TRY_CAST, TRY_DIVIDE, RLIKE, 3-arg REGEXP_REPLACE with $1, DATE_ADD/ADD_MONTHS/LAST_DAY/
 // DATEDIFF, RANGE/SEQUENCE/TRANSFORM/AGGREGATE, and native FORMAT via PRINTF/DATE_FORMAT).
-import { Dialect } from './base.js?v=66bf66a';
-import { KEEP_UPPER } from './arrow.js?v=66bf66a';
-import { POLARS_MATH, polarsMath } from './polars-math.js?v=66bf66a';
-import { POLARS_STATISTICAL, LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=66bf66a';
-import { textKey, textMinMax } from './text-key.js?v=66bf66a';
-import { financialSQL, INLINE_FINANCIAL, DATED_SIMPLE_FINANCIAL, SPARK_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=66bf66a';
-import { formatNumber, formatDate, sparkGeneralNumber, sparkGeneralDate } from './sparksql-format.js?v=66bf66a';
+import { Dialect } from './base.js?v=e44b254';
+import { KEEP_UPPER } from './arrow.js?v=e44b254';
+import { polarsMath } from './polars-math.js?v=e44b254';
+import { LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=e44b254';
+import { textKey, textMinMax } from './text-key.js?v=e44b254';
+import { financialSQL, INLINE_FINANCIAL, DATED_SIMPLE_FINANCIAL, SPARK_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=e44b254';
+import { formatNumber, formatDate, sparkGeneralNumber, sparkGeneralDate } from './sparksql-format.js?v=e44b254';
 
 const FINANCIAL = new Set([...INLINE_FINANCIAL, ...DATED_SIMPLE_FINANCIAL, 'VDB', 'COUPDAYBS', 'PRICE', 'YIELD', 'DURATION', 'MDURATION', 'ACCRINT', 'ODDFPRICE', 'ODDFYIELD', 'ODDLPRICE', 'ODDLYIELD', 'XNPV', 'XIRR']);
 
@@ -57,8 +57,6 @@ export class SparkSqlDialect extends Dialect {
   variantType = true;
   valuesList = true;
   nativeFns = new Set(['unicode', 'exact', 'format_number', 'format_date', 'dax_format_number', 'dax_format_date', 'general_number', 'parse_number', 'parse_datetime']);
-  daxFns = new Set(['GEOMEAN', 'GEOMEANX', 'RANK.EQ', 'FIRSTNONBLANKVALUE', 'LASTNONBLANKVALUE', 'LINEST', 'LINESTX', 'FORMAT LOCALE', 'FORMAT 37 DECIMALS', 'GCD', 'LCM', 'HASH', 'NETWORKDAYS', 'RAND', 'RANDBETWEEN', ...POLARS_MATH, ...POLARS_STATISTICAL]);
-  financialFns = FINANCIAL;
   liftCalls = new Set(['dax_xnpv', 'dax_xirr', ...LIFT_STATISTICAL, ...LIFT_FINANCIAL]);
 
   materialized = '';
@@ -113,8 +111,7 @@ export class SparkSqlDialect extends Dialect {
     return `(${a} IS NOT DISTINCT FROM ${b})`;
   }
   limit(n, offset) {
-    if (n != null) return ` LIMIT ${n}${offset ? ` OFFSET ${offset}` : ''}`;
-    return offset ? ` LIMIT 2147483647 OFFSET ${offset}` : '';
+    return `${n != null ? ` LIMIT ${n}` : ''}${offset ? ` OFFSET ${offset}` : ''}`;
   }
   rowNumber() { return 'ROW_NUMBER() OVER (ORDER BY 1)'; }
   windowOrder(terms) { return terms.length ? `ORDER BY ${terms.join(', ')}` : 'ORDER BY 1'; }
@@ -132,7 +129,7 @@ export class SparkSqlDialect extends Dialect {
     if (exp) {
       return `(${fl(a)} / POWER(10.0e0, GREATEST(COALESCE(CAST(${exp} AS DOUBLE), 0.0e0), -300.0e0)))`;
     }
-    const m = /^NULLIF\((.+),\s*0(?:L|\.0e0)?\)$/i.exec(bt);
+    const m = /^(?:CAST\s*\(\s*)?NULLIF\((.+),\s*0(?:L|\.0e0)?\)(?:\s+AS\s+DOUBLE\s*\))?$/i.exec(bt);
     if (m) {
       const inner = m[1].trim();
       if (NONZERO_LIT.test(inner) || CONST_POW10.test(inner)) return `(${fl(a)} / ${fl(inner)})`;
@@ -173,6 +170,7 @@ export class SparkSqlDialect extends Dialect {
   }
 
   asciiUpper(sql, v) { return typeof v === 'string' ? this.str(v.replace(/[a-z]+/g, m => m.toUpperCase())) : `TRANSLATE(${sql}, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')`; }
+  binaryText = true;
   foldText(sql) { return this.asciiUpper(sql); }
   firstOf(sql, order) { return `SUBSTRING(MIN(CASE WHEN ${sql} IS NOT NULL THEN CONCAT(LPAD(CAST(${order} AS STRING), 19, '0'), ${sql}) END), 20)`; }
   textSortKey(sql) { return textKey(sql, { spark: true }); }
@@ -199,7 +197,13 @@ export class SparkSqlDialect extends Dialect {
       case 'make_date': return `MAKE_DATE(${a.map(v => `CAST(${v} AS INT)`).join(', ')})`;
       case 'split_part': return `SPLIT_PART(${x}, ${y}, CAST(GREATEST(${z}, 1) AS INT))`;
       case 'regexp_replace': return `REGEXP_REPLACE(${x}, ${y}, ${z})`;
-      case 'rtrim': return `TRIM(TRAILING ' ' FROM ${x})`;
+      case 'trim': if (a.length === 2) return `TRIM(BOTH ${y} FROM ${x})`; break;
+      case 'ltrim': return a.length === 2 ? `TRIM(LEADING ${y} FROM ${x})` : `LTRIM(${x})`;
+      case 'rtrim': return a.length === 2 ? `TRIM(TRAILING ${y} FROM ${x})` : `TRIM(TRAILING ' ' FROM ${x})`;
+      case 'like': return `(${x} LIKE ${y})`;
+      case 'regexp_like': return `RLIKE(${x}, ${y})`;
+      case 'regexp_extract': return `CASE WHEN RLIKE(${x}, ${y}) THEN REGEXP_EXTRACT(${x}, ${y}, 0) END`;
+      case 'regexp_count': return `CAST(LENGTH(REGEXP_REPLACE(${x}, ${y}, 'X')) - LENGTH(REGEXP_REPLACE(${x}, ${y}, '')) AS BIGINT)`;
       case 'trunc': return `(SIGNUM(CAST(${x} AS DOUBLE)) * FLOOR(ABS(CAST(${x} AS DOUBLE))))`;
       case 'mod': return `(CAST(${x} AS BIGINT) % NULLIF(CAST(${y} AS BIGINT), 0L))`;
       case 'date_diff_microsecond': return `(UNIX_MICROS(CAST(${y} AS TIMESTAMP)) - UNIX_MICROS(CAST(${x} AS TIMESTAMP)))`;
@@ -459,12 +463,12 @@ export class SparkSqlDialect extends Dialect {
       case 'add_interval': {
         const u = unit(z);
         const asDate = v => `CAST(${v} AS TIMESTAMP)`;
-        if (u === 'DAY') return nodes[0]?.t === 'date' ? asDate(`DATE_ADD(CAST(${x} AS DATE), CAST(${int(y)} AS INT))`) : `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + CAST(${int(y)} AS BIGINT) * 86400000000L)`;
-        if (u === 'WEEK') return nodes[0]?.t === 'date' ? asDate(`DATE_ADD(CAST(${x} AS DATE), CAST(7 * ${int(y)} AS INT))`) : `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + CAST(${int(y)} AS BIGINT) * 604800000000L)`;
-        if (u === 'MONTH' || u === 'QUARTER' || u === 'YEAR') {
-          const mul = u === 'YEAR' ? 12 : u === 'QUARTER' ? 3 : 1;
-          return asDate(`ADD_MONTHS(CAST(${x} AS DATE), CAST(${mul} * ${int(y)} AS INT))`);
-        }
+        // (A constant number of them as it is.)
+        const k = /^(-?\d{1,9})L?$/.exec(y)?.[1], n = k ?? `CAST(${int(y)} AS INT)`, big = k ? `${k}L` : `CAST(${int(y)} AS BIGINT)`;
+        if (u === 'DAY') return nodes[0]?.t === 'date' ? asDate(`DATE_ADD(CAST(${x} AS DATE), ${n})`) : `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + ${big} * 86400000000L)`;
+        if (u === 'WEEK') return nodes[0]?.t === 'date' ? asDate(`DATE_ADD(CAST(${x} AS DATE), CAST(7 * ${int(y)} AS INT))`) : `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + ${big} * 604800000000L)`;
+        if (u === 'MONTH') return asDate(`ADD_MONTHS(CAST(${x} AS DATE), ${n})`);
+        if (u === 'QUARTER' || u === 'YEAR') return asDate(`ADD_MONTHS(CAST(${x} AS DATE), CAST(${u === 'YEAR' ? 12 : 3} * ${int(y)} AS INT))`);
         if (u === 'SECOND') return `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + CAST(ROUND(CAST(${y} AS DOUBLE) * 1000000.0e0, 0) AS BIGINT))`;
         const mult = u === 'HOUR' ? 3600000000 : 60000000;
         return `TIMESTAMP_MICROS(UNIX_MICROS(CAST(${x} AS TIMESTAMP)) + CAST(${int(y)} AS BIGINT) * ${mult})`;
@@ -497,15 +501,17 @@ export class SparkSqlDialect extends Dialect {
     const cond = extra.filter;
     const masked = v => (cond ? `CASE WHEN ${cond} THEN ${v} END` : v);
     const condAnd = c => (cond ? `(${c}) AND (${cond})` : c);
+    // An exact sum's value: a decimal already where it is another exact sum's (extra.decimal).
+    const exact = () => masked(extra.decimal ? x : `CAST(${x} + 0.0e0 AS DECIMAL(38,15))`);
     switch (fn) {
-      case 'sum': return extra.exact && extra.t === 'double'
-        ? `CAST(SUM(${masked(`CAST(${x} + 0.0e0 AS DECIMAL(38,15))`)}) AS DOUBLE)` : `SUM(${masked(x)})`;
+      case 'sum': return extra.keep ? `SUM(${exact()})` : extra.exact && extra.t === 'double'
+        ? `CAST(SUM(${exact()}) AS DOUBLE)` : `SUM(${masked(x)})`;
       case 'sum_currency': {
         const mx = `MAX(${masked(`ABS(${x})`)})`;
         return `CASE WHEN ${mx} >= 922337203685477.5808 THEN ${this.err(this.str(ERR_FIXED), 'decimal', `${mx} >= 922337203685477.5808`)} ELSE SUM(${masked(`ROUND(CAST(${x} AS DECIMAL(38,10)), 4)`)}) END`;
       }
       case 'avg': return extra.exact && extra.t === 'double'
-        ? `CAST(AVG(${masked(`CAST(${x} + 0.0e0 AS DECIMAL(38,15))`)}) AS DOUBLE)` : `AVG(${masked(x)})`;
+        ? `CAST(AVG(${exact()}) AS DOUBLE)` : `AVG(${masked(x)})`;
       case 'min': return `MIN(${masked(x)})`;
       case 'max': return `MAX(${masked(x)})`;
       case 'count': return `NULLIF(COUNT(${masked(x)}), 0)`;

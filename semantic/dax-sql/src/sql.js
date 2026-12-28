@@ -11,7 +11,7 @@
 //
 // is SUMMARIZECOLUMNS of the groups and the aggregates, under CALCULATETABLE of the WHERE's
 // conditions, FILTERed by the HAVING, with the ORDER BY of DAX; LIMIT and OFFSET are the
-// SQL's. GROUP BY a, ROLLUP(b) with GROUPING(b) AS name in the SELECT is ROLLUPADDISSUBTOTAL;
+// SQL's. GROUP BY a, ROLLUP(b) is ROLLUPADDISSUBTOTAL, GROUPING(b) AS name in the SELECT its flag;
 // FETCH FIRST n ROWS WITH TIES is TOPN. A measure keeps its own definition: there is no way
 // to change the filter context besides WHERE. The result is the DAX query's syntax tree
 // (parser.js's), which the compiler takes as it is: no DAX text between them.
@@ -24,12 +24,13 @@
 // A parameter marker (?, $1, $name) is a value the engine binds when it runs the SQL: written
 // back in its place ($n for the n-th ?, so that it can be written more than once), of the type
 // of what it is compared with (x = ?, x IN (?, ?), x BETWEEN ? AND ?), or CAST(? AS type)'s.
-import { DaxError } from './errors.js?v=865c03c';
+import { DaxError } from './errors.js?v=e44b254';
+import { parseExpression } from './parser.js?v=e44b254';
 
 const lc = s => String(s).toLowerCase();
 const sqlSyntax = (msg, pos, src) => new DaxError(`SQL syntax: ${msg}`, { code: 'SYNTAX', pos, src });
 const sqlSemantic = msg => new DaxError(`SQL: ${msg}`, { code: 'SEMANTIC' });
-const sqlUnsupported = msg => new DaxError(`SQL: ${msg} is not supported`, { code: 'UNSUPPORTED' });
+const sqlUnsupported = msg => new DaxError(`SQL: ${msg} does not work yet`, { code: 'ERROR' });
 
 // --- tokens ------------------------------------------------------------------------------
 //   num, str ('text'), id (a bare name), qid ("name", [name], `name`), op, marker ($1, $name;
@@ -106,15 +107,15 @@ function lex(src) {
 //   { k:'name', parts }  { k:'call', fn, args, distinct, star }  { k:'bin', op, l, r }
 //   { k:'not', e }  { k:'neg', e }  { k:'in', e, list, not }  { k:'between', e, lo, hi, not }
 //   { k:'isnull', e, not }  { k:'like', e, pat, not }  { k:'case', base, whens, else }
-//   { k:'cast', e, type }  { k:'marker', v } (a parameter marker, $1 or $name)
+//   { k:'cast', e, type, try }  { k:'marker', v } (a parameter marker, $1 or $name)
 // Each node has `pos`, and `src`, the text it was written as.
 
 const KEYWORDS = new Set(['SELECT', 'FROM', 'WHERE', 'GROUP', 'BY', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'AS', 'AND',
   'OR', 'NOT', 'IN', 'IS', 'NULL', 'BETWEEN', 'LIKE', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'ASC', 'DESC', 'NULLS',
   'ALL', 'DISTINCT', 'TRUE', 'FALSE', 'CAST', 'JOIN', 'UNION', 'ON', 'WITH', 'QUALIFY', 'WINDOW', 'OVER', 'INTERSECT',
   'EXCEPT', 'FETCH', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'USING', 'NATURAL']);
-// EXTRACT(field FROM x): DAX's function of the field.
-const EXTRACT = new Set(['YEAR', 'QUARTER', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND']);
+// EXTRACT(field FROM x): DAX's function of the field (DAYOFWEEK is ISO 8601 Monday=1..Sunday=7).
+const EXTRACT = new Set(['YEAR', 'QUARTER', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'DAYOFWEEK', 'DAYOFYEAR']);
 
 class Parser {
   constructor(src) { this.src = src; this.toks = lex(src); this.i = 0; }
@@ -267,7 +268,9 @@ class Parser {
     const t = this.tok;
     if (t?.t !== 'num' || !/^\d+$/.test(t.v)) throw this.err('expected a whole number');
     this.i++;
-    return Number(t.v);
+    const n = BigInt(t.v);
+    if (n > 9223372036854775807n) throw sqlSemantic(`${t.v} is past the 64-bit integer limit`);
+    return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
   }
   name1() {
     const t = this.tok;
@@ -303,6 +306,10 @@ class Parser {
     }
     if (this.eatKw('IS')) {
       const not = this.eatKw('NOT');
+      if (this.eatKw('DISTINCT')) {
+        this.needKw('FROM');
+        return this.node({ k: 'isdistinct', l, r: this.add(), not }, at);
+      }
       this.needKw('NULL');
       return this.node({ k: 'isnull', e: l, not }, at);
     }
@@ -328,7 +335,7 @@ class Parser {
     if (not) throw this.err('expected IN, BETWEEN or LIKE');
     return l;
   }
-  // || binds looser than + and -, as in PostgreSQL and DuckDB: 'a' || 1 + 2 is 'a3'.
+  // || binds looser than + and -, as in DuckDB: 'a' || 1 + 2 is 'a3'.
   add() {
     const at = this.tok?.at;
     let l = this.sum();
@@ -403,10 +410,10 @@ class Parser {
       const up = t.v.toUpperCase();
       if (up === 'NULL') return this.node({ k: 'null' }, at);
       if (up === 'TRUE' || up === 'FALSE') return this.node({ k: 'bool', v: up === 'TRUE' }, at);
-      if ((up === 'DATE' || up === 'TIMESTAMP') && this.tok?.t === 'str') {
+      if ((up === 'DATE' || up === 'TIMESTAMP' || up === 'TIMESTAMP_NTZ') && this.tok?.t === 'str') {
         const s = this.tok;
         this.i++;
-        return this.node({ k: 'date', v: s.v, time: up === 'TIMESTAMP' }, at);
+        return this.node({ k: 'date', v: s.v, time: up !== 'DATE' }, at);
       }
       if (up === 'CASE') return this.caseExpr(at);
       if (up === 'EXTRACT' && this.isOp('(')) {
@@ -419,14 +426,14 @@ class Parser {
         this.need(')');
         return this.node({ k: 'call', fn: field, args: [e], distinct: false, star: false }, at);
       }
-      if (up === 'CAST' && this.isOp('(')) {
+      if ((up === 'CAST' || up === 'TRY_CAST') && this.isOp('(')) {
         this.i++;
         const e = this.expr();
         this.needKw('AS');
         const type = this.name1();
         if (this.eat('(')) { while (!this.isOp(')') && this.tok) this.i++; this.need(')'); }
         this.need(')');
-        return this.node({ k: 'cast', e, type }, at);
+        return this.node({ k: 'cast', e, type, ...(up === 'TRY_CAST' ? { try: true } : {}) }, at);
       }
       if (this.isOp('(')) {
         this.i++;
@@ -437,8 +444,29 @@ class Parser {
         if (this.isOp('*')) { this.i++; star = true; }
         else if (!this.isOp(')')) do args.push(this.expr()); while (this.eat(','));
         this.need(')');
+        let withinGroup = null, filter = null;
+        if (this.isKw('WITHIN') && this.isKw('GROUP', this.toks[this.i + 1]) && this.isOp('(', this.toks[this.i + 2])) {
+          this.i += 3;
+          this.needKw('ORDER');
+          this.needKw('BY');
+          withinGroup = [];
+          do {
+            const e = this.expr();
+            const desc = this.eatKw('DESC') ? true : (this.eatKw('ASC'), false);
+            let nulls = null;
+            if (this.eatKw('NULLS')) nulls = this.eatKw('FIRST') ? 'first' : (this.needKw('LAST'), 'last');
+            withinGroup.push({ e, desc, nulls });
+          } while (this.eat(','));
+          this.need(')');
+        }
+        if (this.isKw('FILTER') && this.isOp('(', this.toks[this.i + 1])) {
+          this.i += 2;
+          this.needKw('WHERE');
+          filter = this.expr();
+          this.need(')');
+        }
         if (this.isKw('OVER')) throw sqlUnsupported('a window function');
-        return this.node({ k: 'call', fn: up, args, distinct, star }, at);
+        return this.node({ k: 'call', fn: up, args, distinct, star, ...(withinGroup ? { withinGroup } : {}), ...(filter ? { filter } : {}) }, at);
       }
       if (KEYWORDS.has(up)) { this.i--; throw this.err(`unexpected ${t.v}`); }
       return this.dotted(t.v, at);
@@ -477,11 +505,12 @@ export function parseSql(src) { return new Parser(src).query(); }
 // tree as DAX (what sqlToDax returns, for a log to show), and parsing that gives the same tree.
 
 const AGGS = { SUM: 'SUM', AVG: 'AVERAGE', AVERAGE: 'AVERAGE', MIN: 'MIN', MAX: 'MAX', COUNT: 'COUNTA' };
-const FUNCS = { LENGTH: 'LEN', CHAR_LENGTH: 'LEN', SUBSTRING: 'MID', SUBSTR: 'MID', CEIL: 'CEILING' };
+const FUNCS = { LENGTH: 'LEN', CHAR_LENGTH: 'LEN', SUBSTRING: 'MID', SUBSTR: 'MID', CEIL: 'CEILING',
+  TRIM: 'SQL.TRIM', LTRIM: 'SQL.LTRIM', RTRIM: 'SQL.RTRIM' };
 const CASTS = { INT: 'INTEGER', INTEGER: 'INTEGER', BIGINT: 'INTEGER', SMALLINT: 'INTEGER', TINYINT: 'INTEGER',
   DOUBLE: 'DOUBLE', FLOAT: 'DOUBLE', REAL: 'DOUBLE', DECIMAL: 'DOUBLE', NUMERIC: 'DOUBLE',
   VARCHAR: 'STRING', TEXT: 'STRING', STRING: 'STRING', CHAR: 'STRING', BOOLEAN: 'BOOLEAN', BOOL: 'BOOLEAN',
-  DATE: 'DATETIME', TIMESTAMP: 'DATETIME', DATETIME: 'DATETIME' };
+  DATE: 'DATETIME', TIMESTAMP: 'DATETIME', TIMESTAMP_NTZ: 'DATETIME', DATETIME: 'DATETIME' };
 
 // The DAX tree's nodes (parser.js).
 const D = {
@@ -528,12 +557,12 @@ export const printDaxQuery = q => (q.defines?.length ? `DEFINE\n${q.defines.map(
 
 function kids(e) {
   switch (e.k) {
-    case 'bin': return [e.l, e.r];
+    case 'bin': case 'isdistinct': return [e.l, e.r];
     case 'not': case 'neg': case 'isnull': case 'cast': case 'insub': return [e.e];
     case 'in': return [e.e, ...e.list];
     case 'between': return [e.e, e.lo, e.hi];
     case 'like': return [e.e, e.pat];
-    case 'call': return e.args;
+    case 'call': return [...e.args, ...(e.withinGroup ? e.withinGroup.map(o => o.e) : []), ...(e.filter ? [e.filter] : [])];
     case 'row': return e.items;
     case 'case': return [e.base, ...e.whens.flat(), e.else].filter(Boolean);
     default: return [];
@@ -551,12 +580,12 @@ function mapExpr(e, f) {
   if (hit) return hit;
   const m = x => mapExpr(x, f);
   switch (e.k) {
-    case 'bin': return { ...e, l: m(e.l), r: m(e.r) };
+    case 'bin': case 'isdistinct': return { ...e, l: m(e.l), r: m(e.r) };
     case 'not': case 'neg': case 'isnull': case 'cast': case 'insub': return { ...e, e: m(e.e) };
     case 'in': return { ...e, e: m(e.e), list: e.list.map(m) };
     case 'between': return { ...e, e: m(e.e), lo: m(e.lo), hi: m(e.hi) };
     case 'like': return { ...e, e: m(e.e), pat: m(e.pat) };
-    case 'call': return { ...e, args: e.args.map(m) };
+    case 'call': return { ...e, args: e.args.map(m), ...(e.withinGroup ? { withinGroup: e.withinGroup.map(o => ({ ...o, e: m(o.e) })) } : {}), ...(e.filter ? { filter: m(e.filter) } : {}) };
     case 'row': return { ...e, items: e.items.map(m) };
     case 'case': return { ...e, base: m(e.base), whens: e.whens.map(([w, t]) => [m(w), m(t)]), else: m(e.else) };
     default: return e;
@@ -584,17 +613,45 @@ function leavesOf(from) {
   return [...leavesOf(from.l), { rel: from.r, type: from.type, on: from.on }];
 }
 // A measure that counts: 0 over no rows in SQL, where DAX's count is blank.
-const COUNTS = /^\s*(?:COUNTROWS|COUNTA?|COUNTAX|COUNTX|DISTINCTCOUNT|DISTINCTCOUNTNOBLANK)\s*\(/i;
+const COUNTS = /^\s*(?:COUNTROWS|COUNTA?|COUNTAX|COUNTX|DISTINCTCOUNT|DISTINCTCOUNTNOBLANK|APPROXIMATEDISTINCTCOUNT)\s*\(/i;
 // Whether a measure is a count, 0 over no rows over datasets: its SQL's COUNT when it was read
 // from SQL (an Ossie metric: NULLIF(COUNT(..), 0) is NULL there), else its DAX's.
-const isCount = m => (m.sql != null ? /^\s*COUNT\s*\(/i.test(m.sql) : COUNTS.test(m.text));
+const isCount = m => (m.sql != null ? /^\s*(?:COUNT|APPROX_COUNT_DISTINCT)\s*\(/i.test(m.sql) : COUNTS.test(m.text));
 // Whether a DAX tree can be other than blank where what it aggregates is: a COALESCE, IF,
 // SWITCH or ISBLANK in it.
 const fills = x => !!x && typeof x === 'object' && ((x.k === 'call' && ['COALESCE', 'IF', 'SWITCH', 'ISBLANK'].includes(x.fn))
   || Object.values(x).some(v => (Array.isArray(v) ? v.some(fills) : fills(v))));
 
+// Rebinds a windowed Ossie metric's DAX AST to the query's base table variable (`baseVar`) and
+// its deduplicated inner aggregate slot names (`slotMap`: '__a1' -> '__wa1').
+function rewriteWindowAst(n, baseVar, slotMap) {
+  if (!n || typeof n !== 'object') return n;
+  if (n.k === 'name' && n.name === '__base') return { ...n, name: baseVar };
+  if (n.k === 'col' && n.table == null && slotMap.has(n.name)) return { ...n, name: slotMap.get(n.name) };
+  const r = x => rewriteWindowAst(x, baseVar, slotMap);
+  switch (n.k) {
+    case 'call': return { ...n, args: n.args.map(r) };
+    case 'bin': return { ...n, l: r(n.l), r: r(n.r) };
+    case 'neg': case 'not': return { ...n, e: r(n.e) };
+    case 'in': return { ...n, e: r(n.e), set: r(n.set) };
+    case 'row': return { ...n, items: n.items.map(r) };
+    case 'table': return { ...n, rows: n.rows.map(row => row.map(r)) };
+    case 'var': return { ...n, defs: n.defs.map(d => ({ ...d, e: r(d.e) })), body: r(n.body) };
+    default: return n;
+  }
+}
+
+// A table's column a query names: not one the model alone reads (`internal`).
+const named = (table, name) => { const c = table?.colMap.get(lc(name)); return c && !c.internal ? c : undefined; };
+
 export class SqlTranslator {
-  constructor(model) { this.model = model; this.base = this; this.defines = []; }
+  constructor(model, { integerGrouping = false, sqlText = false } = {}) {
+    this.model = model;
+    this.base = this;
+    this.defines = [];
+    this.integerGrouping = integerGrouping;
+    this.sqlText = sqlText;
+  }
 
   // A column by its parts: [table, column] or [column], of the one table that has it. Over the
   // datasets of a FROM (`scope`), [alias, column] or [column] of one of them.
@@ -603,16 +660,16 @@ export class SqlTranslator {
       const rels = [...this.scope.rels.values()];
       if (parts.length === 2) {
         const r = this.scope.rels.get(lc(parts[0]));
-        return r ? r.table.colMap.get(lc(parts[1])) ?? null : null;
+        return r ? named(r.table, parts[1]) ?? null : null;
       }
       if (parts.length !== 1) return null;
-      const found = rels.map(r => ({ r, c: r.table.colMap.get(lc(parts[0])) })).filter(x => x.c);
+      const found = rels.map(r => ({ r, c: named(r.table, parts[0]) })).filter(x => x.c);
       if (found.length > 1) throw sqlSemantic(`column ${parts[0]} is in several relations (${found.map(x => x.r.alias).join(', ')}); name its relation`);
       return found[0]?.c ?? null;
     }
-    if (parts.length === 2) return this.model.findColumn(parts[0], parts[1]);
+    if (parts.length === 2) { const c = this.model.findColumn(parts[0], parts[1]); return c?.internal ? null : c; }
     if (parts.length !== 1) return null;
-    const found = [...this.model.tables.values()].map(t => t.colMap.get(lc(parts[0]))).filter(c => c && !c.query);
+    const found = [...this.model.tables.values()].map(t => named(t, parts[0])).filter(c => c && !c.query);
     if (found.length > 1) throw sqlSemantic(`column ${parts[0]} is in several tables (${found.map(c => c.table.name).join(', ')}); name its table`);
     return found[0] ?? null;
   }
@@ -645,7 +702,7 @@ export class SqlTranslator {
   // `ctx.items` (having) maps the DAX of the SELECT's aggregates to their columns.
   dax(e, ctx) {
     if (ctx.items && hasAgg(e)) {
-      const hit = ctx.items.get(printDax(this.dax(e, { ...ctx, items: null, zero: false })));
+      const hit = ctx.items.get(printDax(this.dax(e, { ...ctx, items: null, zero: false, noCalc: true })));
       if (hit) return hit;
     }
     const sub = x => this.dax(x, ctx);
@@ -673,6 +730,10 @@ export class SqlTranslator {
         return e.op === '%' ? remainder(l, r) : D.bin({ AND: '&&', OR: '||', '||': '&' }[e.op] ?? e.op, l, r);
       }
       case 'isnull': return e.not ? D.not(D.call('ISBLANK', sub(e.e))) : D.call('ISBLANK', sub(e.e));
+      case 'isdistinct': {
+        const eq = D.bin('==', sub(e.l), sub(e.r));
+        return e.not ? eq : D.not(eq);
+      }
       case 'in': {
         const x = D.in(sub(e.e), e.list.map(sub));
         return e.not ? D.not(x) : x;
@@ -691,13 +752,18 @@ export class SqlTranslator {
         return D.call('SWITCH', e.base ? sub(e.base) : D.call('TRUE'), ...parts);
       }
       case 'cast': {
-        const t = CASTS[e.type.toUpperCase()];
-        if (!t) throw sqlUnsupported(`CAST to ${e.type}`);
+        const type = e.type.toUpperCase(), t = CASTS[type];
+        if (!t) throw sqlUnsupported(`${e.try ? 'TRY_CAST' : 'CAST'} to ${e.type}`);
+        if (e.try) {
+          // Bind an untyped parameter as text so a bad value reaches the fallible cast.
+          const x = e.e.k === 'marker' ? { k: 'marker', v: e.e.v, type: 'STRING' } : sub(e.e);
+          return D.call('SQL.TRY_CAST', x, D.word(type === 'DATE' ? 'DATE' : t));
+        }
         // A parameter of the type: what the engine binds is cast to it.
         if (e.e.k === 'marker') return { k: 'marker', v: e.e.v, type: t };
         const x = sub(e.e);
         // CAST(x AS DATE): the day, its time dropped.
-        if (e.type.toUpperCase() === 'DATE') {
+        if (type === 'DATE') {
           return D.call('IF', D.call('ISBLANK', x), D.call('BLANK'), D.call('DATE', D.call('YEAR', x), D.call('MONTH', x), D.call('DAY', x)));
         }
         return D.call('CONVERT', x, D.word(t));
@@ -716,10 +782,16 @@ export class SqlTranslator {
         return D.let(sq.captures.map(x => [x.name, D.col(x.col)]), D.call('CALCULATE', v, D.call('REMOVEFILTERS')));
       }
       case 'insub': {
-        const x = { k: 'in', e: sub(e.e), set: this.inSet(e) };
-        return e.not ? D.not(x) : x;
+        const { set, captures } = this.inSet(e);
+        let x = { k: 'in', e: sub(e.e), set };
+        if (e.not) x = D.not(x);
+        if (!captures.length) return x;
+        if (ctx.mode !== 'where') throw sqlUnsupported(`a correlated subquery outside WHERE (${e.src})`);
+        return D.let(captures.map(c => [c.name, D.col(c.col)]), x);
       }
       case 'call': {
+        if (e.withinGroup) throw sqlUnsupported('WITHIN GROUP');
+        if (e.filter) throw sqlUnsupported('FILTER (WHERE ...)');
         if (isAggCall(e)) return this.aggDax(e, ctx);
         if (isGrouping(e)) {
           const a = ctx.mode === 'having' && e.args.length === 1 && e.args[0].k === 'name' ? ctx.groupings?.get(this.column(e.args[0].parts)) : null;
@@ -733,10 +805,49 @@ export class SqlTranslator {
           const [a, b] = e.args.map(sub);
           return D.call('IF', D.bin('==', a, b), D.call('BLANK'), a);
         }
+        const orBlank = (xs, body) => D.call('IF', xs.map(x => D.call('ISBLANK', x)).reduce((a, b) => D.bin('||', a, b)), D.call('BLANK'), body);
+        if ((e.fn === 'STARTSWITH' || e.fn === 'ENDSWITH') && e.args.length === 2) {
+          const [text, part] = e.args.map(sub);
+          const edge = D.call(e.fn === 'STARTSWITH' ? 'LEFT' : 'RIGHT', text, D.call('LEN', part));
+          return orBlank([text, part], D.call('EXACT', edge, part));
+        }
+        const datePart = (part, x) => {
+          // OSSIE_SQL_2026 DAYOFWEEK is ISO 8601 (Monday=1..Sunday=7, apache/ossie#848).
+          if (part === 'DAYOFWEEK') return orBlank([x], D.call('WEEKDAY', x, D.num(2)));
+          if (part === 'DAYOFYEAR') return orBlank([x], D.bin('+', D.call('DATEDIFF', D.call('DATE', D.call('YEAR', x), D.num(1), D.num(1)), x, D.word('DAY')), D.num(1)));
+          if (EXTRACT.has(part)) return orBlank([x], D.call(part, x));
+          throw sqlUnsupported(`DATE_PART('${part}', ...)`);
+        };
+        if ((e.fn === 'DAYOFWEEK' || e.fn === 'DAYOFYEAR') && e.args.length === 1) return datePart(e.fn, sub(e.args[0]));
+        if (e.fn === 'DATE_PART' && e.args.length === 2 && e.args[0].k === 'str') return datePart(e.args[0].v.toUpperCase(), sub(e.args[1]));
+        if (e.fn === 'DATE_TRUNC' && e.args.length === 2 && e.args[0].k === 'str') {
+          const d = sub(e.args[1]), u = e.args[0].v.toLowerCase();
+          const body = u === 'year' ? D.call('DATE', D.call('YEAR', d), D.num(1), D.num(1))
+            : u === 'quarter' ? D.call('DATE', D.call('YEAR', d), D.bin('+', D.bin('*', D.bin('-', D.call('QUARTER', d), D.num(1)), D.num(3)), D.num(1)), D.num(1))
+            : u === 'month' ? D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.num(1))
+            : u === 'week' ? D.bin('-', D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.call('DAY', d)), D.bin('-', D.call('WEEKDAY', d, D.num(2)), D.num(1)))
+            : u === 'day' ? D.call('DATE', D.call('YEAR', d), D.call('MONTH', d), D.call('DAY', d))
+            : null;
+          if (!body) throw sqlUnsupported(`DATE_TRUNC('${e.args[0].v}', ...)`);
+          return orBlank([d], body);
+        }
+        // OSSIE_SQL_2026 DATEDIFF(part, start, end): boundary-crossing count, Monday-start week (#816).
+        if (e.fn === 'DATEDIFF' && e.args.length === 3 && e.args[0].k === 'name' && e.args[0].parts.length === 1) {
+          const unit = e.args[0].parts[0].toUpperCase();
+          if (['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'].includes(unit)) {
+            const a = sub(e.args[1]), b = sub(e.args[2]);
+            if (unit === 'WEEK') return orBlank([a, b], D.call('DATEDIFF', D.bin('-', a, D.num(1)), D.bin('-', b, D.num(1)), D.word('WEEK')));
+            return orBlank([a, b], D.call('DATEDIFF', a, b, D.word(unit)));
+          }
+        }
+        // SQL:2023 feature T054 (apache/ossie#933): GREATEST/LEAST return NULL if any argument is NULL.
+        if ((e.fn === 'GREATEST' || e.fn === 'LEAST') && e.args.length >= 2) {
+          const fn = e.fn === 'GREATEST' ? 'MAX' : 'MIN';
+          const xs = e.args.map(sub);
+          return orBlank(xs, xs.reduce((a, b) => D.call(fn, a, b)));
+        }
         // LOG(b, x): SQL's base comes first, DAX's last.
         if (e.fn === 'LOG' && e.args.length === 2) return D.call('LOG', sub(e.args[1]), sub(e.args[0]));
-        // SQL's TRIM trims the ends only (DAX's also makes each run of spaces inside one space).
-        if (e.fn === 'TRIM') return { ...D.call('TRIM', ...e.args.map(sub)), ends: true };
         return D.call(FUNCS[e.fn] ?? e.fn, ...e.args.map(sub));
       }
     }
@@ -750,7 +861,11 @@ export class SqlTranslator {
     if (/[%_]/.test(inner)) throw sqlUnsupported(`LIKE '${p}' (only 'x', 'x%', '%x' and '%x%')`);
     const x = this.dax(e.e, ctx), s = D.str(inner), n = D.num([...inner].length);
     const starts = p.startsWith('%'), ends = p.length > 1 && p.endsWith('%');
-    const c = starts && ends ? D.call('CONTAINSSTRING', x, s) : ends ? D.bin('=', D.call('LEFT', x, n), s)
+    // (CONTAINSSTRING's own: a blank holds nothing and ? * ~ are wildcards; LIKE's: a blank is "",
+    // the pattern's characters themselves.)
+    // (`sqlText`: SQL's LIKE, by case.)
+    const c = starts && ends && this.sqlText ? D.call('CONTAINSSTRINGEXACT', x, s)
+      : starts && ends ? D.call('CONTAINSSTRING', D.bin('&', x, D.str('')), D.str(inner.replace(/[?*~]/g, '~$&'))) : ends ? D.bin('=', D.call('LEFT', x, n), s)
       : starts ? D.bin('=', D.call('RIGHT', x, n), s) : D.bin('=', x, s);
     return { x, c };
   }
@@ -758,7 +873,8 @@ export class SqlTranslator {
   inSet(e) {
     const sq = this.subquery(e.q, { distinct: true });
     if (sq.names.length !== 1) throw sqlSemantic(`IN (SELECT ...) has one column: ${e.src}`);
-    return D.call('SELECTCOLUMNS', sq.table, D.str(sq.names[0]), D.ref(sq.names[0]));
+    const t = D.call('SELECTCOLUMNS', sq.table, D.str(sq.names[0]), D.ref(sq.names[0]));
+    return { set: sq.captures.length ? t : this.variable(t), captures: sq.captures };
   }
 
   nameDax(e, ctx) {
@@ -780,7 +896,7 @@ export class SqlTranslator {
     if (!this.outer?.scope || e.parts.length !== 2 || this.scope?.rels.has(lc(e.parts[0]))) return null;
     const r = this.outer.scope.rels.get(lc(e.parts[0]));
     if (!r) return null;
-    const c = r.table.colMap.get(lc(e.parts[1]));
+    const c = named(r.table, e.parts[1]);
     if (!c) throw sqlSemantic(`${e.src}: ${r.alias} has no column ${e.parts[1]}`);
     let v = this.outer.captures.find(x => x.col === c);
     if (!v) {
@@ -788,6 +904,21 @@ export class SqlTranslator {
       this.outer.captures.push(v = { col: c, name: `__o${this.base.outerVars}` });
     }
     return v.name;
+  }
+
+  windowMeasuresIn(e) {
+    const out = [];
+    const walk = x => {
+      if (!x) return;
+      if (x.k === 'call' && (x.fn === 'AGG' || x.fn === 'MEASURE') && x.args.length === 1 && !x.distinct && x.args[0].k === 'name') {
+        const m = this.measure(x.args[0].parts);
+        if (m?.window && !out.includes(m)) out.push(m);
+        return;
+      }
+      kids(x).forEach(walk);
+    };
+    walk(e);
+    return out;
   }
 
   aggDax(e, ctx) {
@@ -798,6 +929,12 @@ export class SqlTranslator {
       if (e.args.length !== 1 || e.distinct || arg.k !== 'name') throw sqlSemantic(`${e.fn} takes a measure: ${e.src}`);
       const m = this.measure(arg.parts);
       if (!m) throw sqlSemantic(`the model has no measure ${arg.src}`);
+      if (ctx.winColOf) {
+        if (m.window) return D.ref(ctx.winColOf.get(m));
+        const ref = this.measureRef(m);
+        const val = ctx.zero && isCount(m) ? D.call('COALESCE', ref, D.num(0)) : ref;
+        return D.ref(ctx.baseAggSlot(val));
+      }
       const ref = this.measureRef(m);
       return ctx.zero && isCount(m) ? D.call('COALESCE', ref, D.num(0)) : ref;
     }
@@ -809,11 +946,15 @@ export class SqlTranslator {
       throw sqlSemantic(`the model has no column ${arg.src}`);
     }
     const zero = x => (ctx.zero && e.fn === 'COUNT' ? D.call('COALESCE', x, D.num(0)) : x);
+    let out;
     if (e.distinct) {
       if (e.fn !== 'COUNT') throw sqlUnsupported(`${e.fn}(DISTINCT …)`);
-      return zero(D.call('DISTINCTCOUNTNOBLANK', D.col(c)));
+      out = zero(D.call('DISTINCTCOUNTNOBLANK', D.col(c)));
+    } else {
+      out = zero(D.call(AGGS[e.fn], D.col(c)));
     }
-    return zero(D.call(AGGS[e.fn], D.col(c)));
+    if (ctx.mode === 'having' && !ctx.noCalc) out = D.call('CALCULATE', out);
+    return ctx.baseAggSlot ? D.ref(ctx.baseAggSlot(out)) : out;
   }
 
   // The query -> { query (the DAX query's tree), limit, offset }.
@@ -833,8 +974,9 @@ export class SqlTranslator {
   }
   datasetOf(parts) { return this.model.hasTable(parts[parts.length - 1]) ? this.model.table(parts[parts.length - 1]) : null; }
 
-  // A query of its own, inside this one: { table, names, oneRow }. LIMIT is TOPN, so it keeps
-  // the rows tied with the last one.
+  // A query of its own, inside this one: { table, names, oneRow }. LIMIT uses WINDOW with
+  // absolute bounds so it caps rows strictly without keeping boundary ties (WITH TIES is
+  // already lowered to TOPN inside the subquery).
   subquery(q, { distinct = false } = {}) {
     // From the translator itself: not the names of the query around it.
     const t = Object.create(this.base);
@@ -849,7 +991,12 @@ export class SqlTranslator {
     if (r.offset != null) throw sqlUnsupported('OFFSET in a subquery');
     if (r.limit != null) {
       if (!ev.order.length) throw sqlUnsupported('LIMIT with no ORDER BY in a subquery');
-      table = D.call('TOPN', D.num(r.limit), table, ...ev.order.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')]));
+      if (r.limit === 0 || r.limit === 0n) table = D.call('FILTER', table, D.call('FALSE'));
+      else {
+        const ord = r.topOrder ?? ev.order;
+        table = D.call('WINDOW', D.num(1), D.word('ABS'), D.num(r.limit), D.word('ABS'), table,
+          D.call('ORDERBY', ...ord.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')])));
+      }
     }
     return { table, names: r.names, oneRow: r.oneRow, captures: t.outer.captures };
   }
@@ -936,6 +1083,17 @@ export class SqlTranslator {
       return { alias: [...alias][0],
         dax: D.call('TREATAS', D.call('SELECTCOLUMNS', sq.table, ...s.pairs.flatMap(p => [D.str(name(p.y)), D.ref(name(p.y))])), ...cols.map(D.col)) };
     });
+    const list = [...rels.values()];
+    // A projection reads every row, including duplicates. IN and semijoin subqueries
+    // that only need distinct values still use the grouping path below.
+    if (rels.size === 1 && !this.distinctOk && !flat.groupBy && !flat.having && !flat.select.some(s => hasAgg(s.e))) {
+      const row = e => t.dax(e, { mode: 'where' });
+      const items = flat.select.map(s => ({ name: itemName(s), e: s.e }));
+      let rows = D.table(list[0].table.name);
+      if (filters.length) rows = D.call('CALCULATETABLE', rows, ...filters.map(f => f.dax));
+      if (flat.where) rows = D.call('FILTER', rows, row(flat.where));
+      return t.projectResult(flat, rows, items, items.map(it => row(it.e)), row, false);
+    }
     // One dataset, or a star of them (star()), grouped by their columns: SUMMARIZECOLUMNS.
     // Anything else: the joined rows.
     const plain = e => e.k === 'name' || hasAgg(e) || isConstant(e) || isGrouping(e);
@@ -943,7 +1101,6 @@ export class SqlTranslator {
     const simple = flat.select.every(s => plain(s.e)) && byColumns;
     const star = simple && rels.size > 1 ? this.star(rels, flat) : null;
     if (!simple || (rels.size > 1 && !star)) return t.joined(flat, rels, filters);
-    const list = [...rels.values()];
     t.ossie = { root: (star?.root ?? list[0]).table, filters: [...filters.map(f => f.dax), ...(star?.filters ?? [])], distinctOk: !!this.distinctOk };
     if (star) {
       // Each AGG(r.m) as the star reads it.
@@ -977,10 +1134,10 @@ export class SqlTranslator {
     if ([...q.select.map(s => s.e), q.having, ...q.orderBy.map(o => o.e)].some(e => e && plainAgg(e))) return null;
     const colRel = parts => {
       if (parts.length === 2) {
-        const r = rels.get(lc(parts[0])), c = r?.table.colMap.get(lc(parts[1]));
+        const r = rels.get(lc(parts[0])), c = named(r?.table, parts[1]);
         return c ? { r, c } : null;
       }
-      const found = parts.length === 1 ? list.map(r => ({ r, c: r.table.colMap.get(lc(parts[0])) })).filter(x => x.c) : [];
+      const found = parts.length === 1 ? list.map(r => ({ r, c: named(r.table, parts[0]) })).filter(x => x.c) : [];
       return found.length === 1 ? found[0] : null;
     };
     const conjuncts = e => {
@@ -1081,11 +1238,11 @@ export class SqlTranslator {
     const jn = (r, c) => `${r.alias}.${c.name}`;
     const colOf = parts => {
       if (parts.length === 2) {
-        const r = rels.get(lc(parts[0])), c = r?.table.colMap.get(lc(parts[1]));
+        const r = rels.get(lc(parts[0])), c = named(r?.table, parts[1]);
         return c ? { r, c } : null;
       }
       if (parts.length !== 1) return null;
-      const found = list.map(r => ({ r, c: r.table.colMap.get(lc(parts[0])) })).filter(x => x.c);
+      const found = list.map(r => ({ r, c: named(r.table, parts[0]) })).filter(x => x.c);
       if (found.length > 1) throw sqlSemantic(`column ${parts[0]} is in several relations (${found.map(x => x.r.alias).join(', ')}); name its relation`);
       return found[0] ?? null;
     };
@@ -1146,6 +1303,7 @@ export class SqlTranslator {
       if (e.args.length !== 1 || e.distinct || arg.k !== 'name') throw sqlSemantic(`${e.fn} takes a measure: ${e.src}`);
       const hit = measureOf(arg.parts);
       if (!hit) throw sqlSemantic(`no relation of the FROM has a measure ${arg.src}`);
+      if (hit.m.window) throw sqlUnsupported(`windowed metric ${hit.m.name} over an explicit JOIN`);
       const key = `${lc(hit.r.alias)}|${lc(hit.m.name)}`;
       let x = measures.find(y => y.key === key);
       if (!x) measures.push(x = { key, name: `__m${measures.length + 1}`, ...hit });
@@ -1177,11 +1335,8 @@ export class SqlTranslator {
     // The items, and the groups: GROUP BY's expressions, each named by the item it is.
     const itemName = s => s.alias ?? (s.e.k === 'name' ? s.e.parts[s.e.parts.length - 1] : s.e.src);
     const items = q.select.map(s => ({ e: s.e, name: itemName(s), agg: hasAgg(s.e), constant: isConstant(s.e) }));
-    const seen = new Set();
     for (const it of items) {
       if (isGrouping(it.e)) throw sqlUnsupported(`${it.e.src}: GROUPING over a join`);
-      if (seen.has(lc(it.name))) throw sqlSemantic(`two columns of the result are named ${it.name}`);
-      seen.add(lc(it.name));
     }
     if (!q.groupBy && !q.having && !items.some(it => it.agg)) throw sqlUnsupported('the rows of a join, with no aggregate');
     const fields = items.filter(it => !it.agg && !it.constant);
@@ -1215,17 +1370,6 @@ export class SqlTranslator {
 
     const out = items.map(it => (it.group ? D.ref(it.group.name) : g.dax(it.e, { mode: 'agg' })));
     const having = q.having && g.dax(q.having, { mode: 'having' });
-    const orderBy = q.orderAll ? items.map((_, i) => ({ e: { k: 'num', v: String(i + 1), src: String(i + 1) }, ...q.orderAll })) : q.orderBy;
-    const order = orderBy.flatMap(o => {
-      let i = -1;
-      if (o.e.k === 'num' && /^\d+$/.test(o.e.v)) i = Number(o.e.v) - 1;
-      else if (o.e.k === 'name' && o.e.parts.length === 1) i = items.findIndex(it => lc(it.name) === lc(o.e.parts[0]));
-      if (i < 0) { const d = printDax(g.dax(o.e, { mode: 'agg' })); i = out.findIndex(x => printDax(x) === d); }
-      if (i < 0 || i >= items.length) throw sqlUnsupported(`ORDER BY ${o.e.src}: order by a column of the result`);
-      const key = { e: D.ref(items[i].name), desc: o.desc };
-      if (!o.nulls || o.nulls === (o.desc ? 'last' : 'first')) return [key];
-      return [{ e: D.call('ISBLANK', key.e), desc: o.nulls === 'first' }, key];
-    });
 
     // Each measure, on each group: its relation's keys among the group's rows, none padded.
     const value = x => {
@@ -1238,15 +1382,44 @@ export class SqlTranslator {
     };
     let table = D.call('ADDCOLUMNS', spine, ...measures.flatMap(x => [D.str(x.name), value(x)]));
     if (having) table = D.call('FILTER', table, having);
+    return this.projectResult(q, table, items, out, e => g.dax(e, { mode: 'agg' }), !groups.length && !q.having);
+  }
+
+  projectResult(q, table, items, out, orderExpr, oneRow) {
+    const seen = new Set();
+    for (const it of items) {
+      if (seen.has(lc(it.name))) throw sqlSemantic(`two columns of the result are named ${it.name}`);
+      seen.add(lc(it.name));
+    }
+    const orderBy = q.orderAll ? items.map((_, i) => ({ e: { k: 'num', v: String(i + 1), src: String(i + 1) }, ...q.orderAll })) : q.orderBy;
+    const orderKeys = orderBy.map(o => {
+      let i = -1;
+      if (o.e.k === 'num' && /^\d+$/.test(o.e.v)) i = Number(o.e.v) - 1;
+      else if (o.e.k === 'name' && o.e.parts.length === 1) i = items.findIndex(it => lc(it.name) === lc(o.e.parts[0]));
+      if (i < 0) { const d = printDax(orderExpr(o.e)); i = out.findIndex(x => printDax(x) === d); }
+      if (i < 0 || i >= items.length) throw sqlUnsupported(`ORDER BY ${o.e.src}: order by a column of the result`);
+      return { o, key: { e: D.ref(items[i].name), desc: o.desc } };
+    });
+    const order = orderKeys.flatMap(({ o, key }) => {
+      if (!o.nulls || o.nulls === (o.desc ? 'last' : 'first')) return [key];
+      return [{ e: D.call('ISBLANK', key.e), desc: o.nulls === 'first' }, key];
+    });
+    // DAX TOPN / WINDOW DEFAULT ranks numeric BLANK as 0 (after negatives), so explicit ISBLANK
+    // ordering preserves SQL NULLS FIRST / NULLS LAST semantics even below negative values.
+    const topOrder = orderKeys.flatMap(({ o, key }) => [
+      { e: D.call('ISBLANK', key.e), desc: o.nulls ? o.nulls === 'first' : !o.desc },
+      key,
+    ]);
+
     table = D.call('SELECTCOLUMNS', table, ...items.flatMap((it, k) => [D.str(it.name), out[k]]));
     // FETCH FIRST n ROWS WITH TIES, as over one relation.
     if (q.ties != null) {
       if (!order.length) throw sqlSemantic('FETCH … WITH TIES needs an ORDER BY');
-      table = D.call('TOPN', D.num(q.ties), table, ...order.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')]));
+      table = D.call('TOPN', D.num(q.ties), table, ...topOrder.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')]));
     }
     return {
       query: { defines: [], evaluates: [{ e: table, order, start: [] }] }, limit: q.limit, offset: q.offset,
-      names: items.map(it => it.name), oneRow: !groups.length && !q.having,
+      topOrder, names: items.map(it => it.name), oneRow,
     };
   }
   // A join's ON as [{ other, y }] when it is equalities of a column of `alias` (y) to a column
@@ -1287,6 +1460,10 @@ export class SqlTranslator {
       }
       const plain = this.dax(e, { mode: 'agg' });
       const m = isAggCall(e) && (e.fn === 'AGG' || e.fn === 'MEASURE') ? this.measure(e.args[0].parts) : null;
+      const windowMeasures = this.windowMeasuresIn(e);
+      if (windowMeasures.length) {
+        return { e, windowMeasures, key: printDax(plain), name: alias ?? m?.name ?? e.src };
+      }
       // Over datasets, a count is 0 over no rows (SQL's). An item that is one: 0 in the result,
       // as in SUMMARIZECOLUMNS it stays blank, so that the groups are those of the rows. A count
       // inside an expression: 0 there, and the expression blank where the group has no rows.
@@ -1299,6 +1476,7 @@ export class SqlTranslator {
       names.add(lc(it.name));
     }
     const dims = items.filter(it => it.col), flags = items.filter(it => it.grouping), aggs = items.filter(it => it.ast);
+    const winItems = items.filter(it => it.windowMeasures);
     const constants = items.filter(it => it.constant);
 
     // The groups, and the ROLLUPs: each one ROLLUPADDISSUBTOTAL, whose levels are a column or
@@ -1330,9 +1508,8 @@ export class SqlTranslator {
           rollups.push(g.args.map(level => {
             const cols = (level.k === 'row' ? level.items : [level]).map(groupCol);
             const flag = flags.find(f => cols.includes(f.grouping))
-              // Over datasets, a level the SELECT has no GROUPING of: its flag, left out of the result.
-              ?? (ossie ? { name: `__level${rollups.length + 1}_${cols.map(c => c.name).join('_')}`, hidden: true } : null);
-            if (!flag) throw sqlSemantic(`ROLLUP(${level.src}) needs GROUPING(${level.k === 'row' ? level.items[0].src : level.src}) in the SELECT: its subtotal rows' flag`);
+              // A level the SELECT has no GROUPING of: its flag, left out of the result.
+              ?? { name: `__level${rollups.length + 1}_${cols.map(c => c.name).join('_')}`, hidden: true };
             return { cols, flag };
           }));
           continue;
@@ -1354,32 +1531,97 @@ export class SqlTranslator {
     for (const f of flags) if (!rolled.includes(f.grouping)) throw sqlSemantic(`${f.e.src}: ${f.grouping.name} is not rolled up by a ROLLUP`);
     for (const c of rolled) if (groups.includes(c)) throw sqlSemantic(`${c.name} is both grouped and rolled up`);
 
-    // HAVING's names: the SELECT's, on the groups' rows.
-    const itemRef = it => it.col ? D.col(it.col) : it.constant ?? D.ref(it.name);
+    // HAVING's names: the SELECT's, on the groups' rows. Windowed metrics are evaluated after HAVING.
+    if (q.having) {
+      const havingWm = this.windowMeasuresIn(q.having);
+      if (havingWm.length) throw sqlSemantic(`windowed metric ${havingWm[0].name} cannot be used in HAVING`);
+      if (winItems.length) {
+        const winNames = new Set(winItems.map(it => lc(it.name)));
+        someExpr(q.having, x => {
+          if (x.k === 'name' && x.parts.length === 1 && winNames.has(lc(x.parts[0])) && !this.column(x.parts)) {
+            throw sqlSemantic(`windowed metric ${x.parts[0]} cannot be used in HAVING`);
+          }
+          return false;
+        });
+      }
+    }
+    const groupings = new Map(rollups.flat().flatMap(l => {
+      const flag = D.ref(l.flag.name);
+      const value = this.integerGrouping ? D.call('IF', flag, D.num(1), D.num(0)) : flag;
+      return l.cols.map(c => [c, value]);
+    }));
+    const itemRef = it => it.grouping ? groupings.get(it.grouping) : it.col ? D.col(it.col) : it.constant ?? D.ref(it.name);
     const zeroRef = it => (it.count ? D.call('COALESCE', itemRef(it), D.num(0)) : itemRef(it));
-    const aliases = new Map(items.map(it => [lc(it.name), zeroRef(it)]));
+    const aliases = new Map(items.filter(it => !it.windowMeasures).map(it => [lc(it.name), zeroRef(it)]));
     const aggItems = new Map(aggs.map(it => [it.key, zeroRef(it)]));
-    const groupings = new Map(rollups.flat().flatMap(l => l.cols.map(c => [c, D.ref(l.flag.name)])));
     const having = q.having && this.dax(q.having, { mode: 'having', groups: grouped, aliases, items: aggItems, groupings, zero: !!ossie });
+
+    // Post-aggregation windowed Ossie metrics: validate required GROUP BY columns and extract
+    // their inner aggregates into the base SUMMARIZECOLUMNS before hoisting into a DEFINE VAR.
+    const winMeasures = [], winColOf = new Map(), measureSlots = new Map();
+    const winAggByDax = new Map(), winAggArgs = [], extraBaseByDax = new Map(), extraBaseArgs = [];
+    for (const it of aggs) extraBaseByDax.set(it.key, it.name);
+    if (winItems.length) {
+      if (rollups.length) throw sqlUnsupported('windowed metric with ROLLUP');
+      for (const it of winItems) {
+        for (const m of it.windowMeasures) {
+          if (!winColOf.has(m)) {
+            for (const req of m.window.requiredCols) {
+              const c = this.model.findColumn(req.table, req.column);
+              if (!c || !grouped.includes(c)) {
+                throw sqlSemantic(`metric ${m.name} requires ${req.table}.${req.column} in GROUP BY`);
+              }
+            }
+            winMeasures.push(m);
+            winColOf.set(m, `__wm${winMeasures.length}`);
+            const sm = new Map();
+            for (const a of m.window.aggs) {
+              let slot = winAggByDax.get(a.dax);
+              if (!slot) {
+                slot = `__wa${winAggByDax.size + 1}`;
+                winAggByDax.set(a.dax, slot);
+                winAggArgs.push(D.str(slot), parseExpression(a.dax));
+              }
+              sm.set(a.id, slot);
+            }
+            measureSlots.set(m, sm);
+          }
+        }
+      }
+      const baseAggSlot = ast => {
+        const k = printDax(ast);
+        let slot = extraBaseByDax.get(k);
+        if (!slot) {
+          slot = `__wb${extraBaseArgs.length / 2 + 1}`;
+          extraBaseByDax.set(k, slot);
+          extraBaseArgs.push(D.str(slot), ast);
+        }
+        return slot;
+      };
+      for (const it of winItems) {
+        it.postDax = this.dax(it.e, { mode: 'agg', zero: !!ossie, winColOf, baseAggSlot });
+      }
+    }
 
     // An expression that is not blank over no rows (a count made 0, COALESCE): blank where the
     // group has none of the root's rows, so that it makes no group of its own.
     const guard = it => (it.filled && grouped.length ? D.call('IF', D.call('ISBLANK', D.call('COUNTROWS', D.table(ossie.root.name))), D.call('BLANK'), it.ast) : it.ast);
-    const aggArgs = aggs.flatMap(it => [D.str(it.name), guard(it)]);
+    const aggArgs = [...aggs.flatMap(it => [D.str(it.name), guard(it)]), ...winAggArgs, ...extraBaseArgs];
     const rollupArgs = rollups.map(levels => D.call('ROLLUPADDISSUBTOTAL', ...levels.flatMap(l => [
       l.cols.length > 1 ? D.call('ROLLUPGROUP', ...l.cols.map(D.col)) : D.col(l.cols[0]), D.str(l.flag.name)])));
     // Over datasets, a group is one the rows have: the root's rows counted beside the
     // aggregates, so that a group whose aggregates are all blank is kept.
     const ROWS = '__rows';
     const rowsArgs = ossie && grouped.length ? [D.str(ROWS), D.call('COUNTROWS', D.table(ossie.root.name))] : [];
-    let table = grouped.length || (q.groupBy && !aggs.length && !constants.length)
+    let table = grouped.length || (q.groupBy && !aggArgs.length && !constants.length && !winItems.length)
       ? D.call('SUMMARIZECOLUMNS', ...groups.map(D.col), ...rollupArgs, ...rowsArgs, ...aggArgs)
-      // Nothing to group or aggregate: the one row is the constants'.
-      : D.call('ROW', ...(aggArgs.length ? aggArgs : constants.flatMap(it => [D.str(it.name), it.constant])));
+      // Nothing to group or aggregate: the one row is the constants' (or a 1-row base for OVER ()).
+      : D.call('ROW', ...(aggArgs.length ? aggArgs : constants.length ? constants.flatMap(it => [D.str(it.name), it.constant]) : [D.str('__all'), D.num(1)]));
     if (having) table = D.call('FILTER', table, having);
 
     // WHERE: one filter of CALCULATETABLE per condition joined by AND, each on the columns of
     // one table or, if not, of the columns it names.
+    let whereFilters = ossie?.filters ?? [];
     if (q.where) {
       const conj = [];
       const split = e => (e.k === 'bin' && e.op === 'AND' ? (split(e.l), split(e.r)) : conj.push(e));
@@ -1408,14 +1650,24 @@ export class SqlTranslator {
         const all = c => D.call('ALL', D.col(c));
         return D.call('FILTER', cols.length === 1 ? all(cols[0]) : D.call('CROSSJOIN', ...cols.map(all)), dax);
       });
-      table = D.call('CALCULATETABLE', table, ...filters, ...(ossie?.filters ?? []));
+      whereFilters = [...filters, ...(ossie?.filters ?? [])];
+      table = D.call('CALCULATETABLE', table, ...whereFilters);
     } else if (ossie?.filters.length) table = D.call('CALCULATETABLE', table, ...ossie.filters);
+
+    if (winMeasures.length) {
+      const baseVar = this.variable(table);
+      const addArgs = winMeasures.flatMap(m => [
+        D.str(winColOf.get(m)),
+        rewriteWindowAst(parseExpression(m.window.expr), baseVar.name, measureSlots.get(m)),
+      ]);
+      table = D.call('ADDCOLUMNS', baseVar, ...addArgs);
+    }
 
     // The result's columns in the SELECT's order and names; over datasets, a count blank over
     // no rows is 0.
     const scOrder = [...groups.map(g => dims.find(d => d.col === g)), ...aggs];
-    const same = !ossie && !rollups.length && scOrder.length === items.length && scOrder.every((it, i) => it === items[i]) && !dims.some(d => d.renamed);
-    const outItem = it => (it.count ? D.call('COALESCE', itemRef(it), D.num(0)) : itemRef(it));
+    const same = !ossie && !rollups.length && !winItems.length && scOrder.length === items.length && scOrder.every((it, i) => it === items[i]) && !dims.some(d => d.renamed);
+    const outItem = it => (it.windowMeasures ? it.postDax : it.count ? D.call('COALESCE', itemRef(it), D.num(0)) : itemRef(it));
     if (!same) table = D.call('SELECTCOLUMNS', table, ...items.flatMap(it => [D.str(it.name), outItem(it)]));
 
     // ORDER BY: a SELECT item (its name, its position, or the same expression), or an
@@ -1427,29 +1679,36 @@ export class SqlTranslator {
     const orderBy = q.orderAll
       ? items.map((_, i) => ({ e: { k: 'num', v: String(i + 1), src: String(i + 1) }, ...q.orderAll }))
       : q.orderBy;
-    const order = orderBy.flatMap(o => {
-      const key = this.orderKey(o, { items, dims, aggs, outRef });
+    const allAggs = [...aggs, ...winItems];
+    const orderKeys = orderBy.map(o => ({ o, key: this.orderKey(o, { items, dims, aggs: allAggs, outRef, whereFilters }) }));
+    const order = orderKeys.flatMap(({ o, key }) => {
       // NULLS FIRST or LAST, where DAX sorts blanks the other way: by ISBLANK first.
       if (!o.nulls || o.nulls === (o.desc ? 'last' : 'first')) return [key];
       if (!ossie) throw sqlUnsupported(`NULLS ${o.nulls.toUpperCase()} with ${o.desc ? 'DESC' : 'ASC'} (blanks sort first ascending, last descending)`);
       return [{ e: D.call('ISBLANK', key.e), desc: o.nulls === 'first' }, key];
     });
+    // DAX TOPN / WINDOW DEFAULT ranks numeric BLANK as 0 (after negatives), so explicit ISBLANK
+    // ordering preserves SQL NULLS FIRST / NULLS LAST semantics even below negative values.
+    const topOrder = orderKeys.flatMap(({ o, key }) => [
+      { e: D.call('ISBLANK', key.e), desc: o.nulls ? o.nulls === 'first' : !o.desc },
+      key,
+    ]);
 
     // FETCH FIRST n ROWS WITH TIES: TOPN, which keeps the rows tied with the n-th on the ORDER BY.
     if (q.ties != null) {
       if (!order.length) throw sqlSemantic('FETCH … WITH TIES needs an ORDER BY');
-      table = D.call('TOPN', D.num(q.ties), table, ...order.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')]));
+      table = D.call('TOPN', D.num(q.ties), table, ...topOrder.flatMap(o => [o.e, D.word(o.desc ? 'DESC' : 'ASC')]));
     }
 
     return {
       query: { defines: [], evaluates: [{ e: table, order, start: [] }] }, limit: q.limit, offset: q.offset,
-      names: items.map(it => it.name), oneRow: !grouped.length && !q.groupBy && !q.having,
+      topOrder, names: items.map(it => it.name), oneRow: !grouped.length && !q.groupBy && !q.having,
     };
   }
 
   // An ORDER BY key: a SELECT item (its name, its position, or the same expression), or an
   // aggregate on the result's rows.
-  orderKey({ e, desc }, { items, dims, aggs, outRef }) {
+  orderKey({ e, desc }, { items, dims, aggs, outRef, whereFilters = [] }) {
     let it = null;
     if (e.k === 'num' && /^\d+$/.test(e.v)) {
       it = items[Number(e.v) - 1];
@@ -1462,9 +1721,14 @@ export class SqlTranslator {
       const d = printDax(this.dax(e, { mode: 'agg' }));
       it = aggs.find(a => a.key === d);
       if (!it) {
+        for (const m of this.windowMeasuresIn(e)) {
+          const refKey = printDax(this.measureRef(m));
+          if (!aggs.some(a => a.key === refKey)) throw sqlUnsupported(`ORDER BY ${e.src}: select windowed metric ${m.name} to order by it`);
+        }
         const outAliases = new Map(items.map(x => [lc(x.name), outRef(x)]));
         const outItems = new Map(aggs.map(a => [a.key, D.ref(a.name)]));
-        return { e: this.dax(e, { mode: 'having', groups: dims.map(x => x.col), aliases: outAliases, items: outItems }), desc };
+        const expr = this.dax(e, { mode: 'having', groups: dims.map(x => x.col), aliases: outAliases, items: outItems });
+        return { e: whereFilters.length ? D.call('CALCULATE', expr, ...whereFilters) : expr, desc };
       }
     } else throw sqlUnsupported(`ORDER BY ${e.src}: order by a column of the result`);
     return { e: outRef(it), desc };
@@ -1601,6 +1865,12 @@ export function spliceStatement(text, relations, dialect) {
   return sql;
 }
 
+// Both statement scanners see FROM in a null-safe comparison as well as in a FROM clause.
+export function fromClause(toks, k) {
+  const word = (i, w) => toks[i]?.t === 'word' && toks[i].v.toUpperCase() === w;
+  return word(k, 'FROM') && !(word(k - 1, 'DISTINCT') && (word(k - 2, 'IS') || (word(k - 2, 'NOT') && word(k - 3, 'IS'))));
+}
+
 export function modelRelations(src, name = 'model') {
   const toks = scan(src);
   const kw = (t, w) => t?.t === 'word' && t.v.toUpperCase() === w;
@@ -1623,7 +1893,7 @@ export function modelRelations(src, name = 'model') {
   // Whether the SELECT at toks[s] reads the model: its own FROM, at its own depth.
   const readsModel = s => {
     const d = toks[s].depth;
-    for (let k = s + 1; k < toks.length && toks[k].depth >= d; k++) if (toks[k].depth === d && kw(toks[k], 'FROM')) return isModelAt(k + 1);
+    for (let k = s + 1; k < toks.length && toks[k].depth >= d; k++) if (toks[k].depth === d && fromClause(toks, k)) return isModelAt(k + 1);
     return false;
   };
   const setOp = toks.some(t => t.depth === 0 && ['UNION', 'INTERSECT', 'EXCEPT'].some(w => kw(t, w)));
@@ -1662,7 +1932,7 @@ export function modelRelations(src, name = 'model') {
       k = e;
       continue;
     }
-    if ((kw(t, 'FROM') || kw(t, 'JOIN')) && isModelAt(k + 1))
+    if ((fromClause(toks, k) || kw(t, 'JOIN')) && isModelAt(k + 1))
       throw new DaxError(`SQL: the model is not a table: ask it in a SELECT ... FROM ${nameParts(name).join('.')} in parentheses (a subquery, or a WITH's query)`,
         { code: 'SEMANTIC', pos: toks[k + 1].at, src });
   }
