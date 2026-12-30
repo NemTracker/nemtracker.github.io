@@ -1,16 +1,16 @@
 // DuckDB (1.1 and later; tested on 1.5).
-import { Dialect } from './base.js?v=d21eb6e';
-import { mathSQL } from './duckdb-math.js?v=d21eb6e';
-import { serializeSQL } from './duckdb-serialize.js?v=d21eb6e';
-import { financialSQL } from './duckdb-financial.js?v=d21eb6e';
-import { statisticalSQL } from './duckdb-statistical.js?v=d21eb6e';
-import { scalarBounds } from './duckdb-bounds.js?v=d21eb6e';
+import { Dialect } from './base.js?v=fabef72';
+import { mathSQL } from './duckdb-math.js?v=fabef72';
+import { serializeSQL } from './duckdb-serialize.js?v=fabef72';
+import { financialSQL } from './duckdb-financial.js?v=fabef72';
+import { statisticalSQL } from './duckdb-statistical.js?v=fabef72';
+import { scalarBounds } from './duckdb-bounds.js?v=fabef72';
 
 // ASCII's symbols (not the space, hyphen, apostrophe or underscore, which word sorting places),
 // by code point, and as ICU orders them (en_US).
 const SYMBOLS = '!"#$%&()*+,./:;<=>?@[\\]^`{|}~';
 const ICU_SYMBOLS = ',;:!?."()[]{}@*/\\&#%`^+<=>|~$';
-import { formatNumber, formatDate, generalNumber, generalDate, dateSerial, serialDate } from './duckdb-format.js?v=d21eb6e';
+import { formatNumber, formatDate, generalNumber, generalDate, dateSerial, serialDate } from './duckdb-format.js?v=fabef72';
 
 const UNIT_SQL = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 

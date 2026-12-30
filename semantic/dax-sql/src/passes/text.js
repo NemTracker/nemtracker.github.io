@@ -17,7 +17,7 @@
 // a whole number (engines write a double each in its own way: 3.0, 3, 3E0): the 15 digits are a
 // whole number, the point put where the exponent says.
 
-import { generalDateOf, dateFormat } from '../format.js?v=d21eb6e';
+import { generalDateOf, dateFormat } from '../format.js?v=fabef72';
 
 const lit = (v, t) => ({ k: 'lit', v, t, nn: v !== null });
 const pop = (op, a, t, nn = false, extra = {}) => ({ k: 'pop', op, a, t, nn, ...extra });

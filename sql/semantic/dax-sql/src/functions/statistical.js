@@ -1,6 +1,6 @@
-import * as ir from '../ir.js?v=d21eb6e';
-import { semantic, unsupported } from '../errors.js?v=d21eb6e';
-import { isDesc } from './aggregate.js?v=d21eb6e';
+import * as ir from '../ir.js?v=fabef72';
+import { semantic, unsupported } from '../errors.js?v=fabef72';
+import { isDesc } from './aggregate.js?v=fabef72';
 
 const signatures = {
   'NORM.DIST': [4], 'NORM.INV': [3], 'NORM.S.DIST': [2], 'NORM.S.INV': [1],

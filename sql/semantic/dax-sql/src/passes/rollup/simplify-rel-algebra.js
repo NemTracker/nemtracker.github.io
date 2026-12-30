@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=d21eb6e';
-import { mapKids, mapScalars, conjuncts } from '../decorrelate.js?v=d21eb6e';
-import { hasExtraExpr, deepRefs, isOneSideKey, aggRefs, mapExists } from './helpers.js?v=d21eb6e';
+import * as P from '../../plan.js?v=fabef72';
+import { mapKids, mapScalars, conjuncts } from '../decorrelate.js?v=fabef72';
+import { hasExtraExpr, deepRefs, isOneSideKey, aggRefs, mapExists } from './helpers.js?v=fabef72';
 
 // Extract dimension lookups available on a relation `r`:
 // Map<table, Array<{ keyCol, viaLeftJoin, attrs: Map<lineage, col> }>>

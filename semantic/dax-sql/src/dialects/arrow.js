@@ -4,9 +4,9 @@
 // zero an error, and its own names for the date functions. Each relation a SELECT reads is a CTE
 // of its own (no MATERIALIZED), a value is written where it is read, a blank-safe key is
 // IS NOT DISTINCT FROM.
-import { Dialect } from './base.js?v=d21eb6e';
-import { semantic } from '../errors.js?v=d21eb6e';
-import { generalNumber, generalDate, dateSerial, serialDate, e14 } from './arrow-format.js?v=d21eb6e';
+import { Dialect } from './base.js?v=fabef72';
+import { semantic } from '../errors.js?v=fabef72';
+import { generalNumber, generalDate, dateSerial, serialDate, e14 } from './arrow-format.js?v=fabef72';
 
 const UNIT_SQL = { day: 'DAY', week: 'WEEK', month: 'MONTH', quarter: 'QUARTER', year: 'YEAR', hour: 'HOUR', minute: 'MINUTE', second: 'SECOND' };
 const fl = x => `CAST(${x} AS DOUBLE PRECISION)`;

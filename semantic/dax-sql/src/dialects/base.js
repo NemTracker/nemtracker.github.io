@@ -16,7 +16,7 @@
 // agg(fn, arg, extra) the aggregates of ir.js: sum avg min max count countrows dcount dcountnb
 //   countblank product median pct_inc pct_exc pctx_inc pctx_exc stdev_s stdev_p var_s var_p concat
 //   hasone count0 dcount0 sum_currency
-import { DaxError, unsupported } from '../errors.js?v=d21eb6e';
+import { DaxError, unsupported } from '../errors.js?v=fabef72';
 
 export class Dialect {
   name = 'ansi';
