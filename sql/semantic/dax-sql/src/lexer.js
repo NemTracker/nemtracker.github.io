@@ -6,7 +6,7 @@
 //   col  [name] (v without brackets, ]] unescaped)
 //   param @name, a query parameter
 //   op   an operator or punctuation
-import { DaxError, syntax } from './errors.js?v=f110a2f';
+import { DaxError, syntax } from './errors.js?v=9c51be1';
 
 // => and : belong to DEFINE FUNCTION.
 const OPS = ['==', '=>', ':', '&&', '||', '<>', '<=', '>=', '=', '<', '>', '+', '-', '*', '/', '^', '&', '(', ')', '{', '}', ','];

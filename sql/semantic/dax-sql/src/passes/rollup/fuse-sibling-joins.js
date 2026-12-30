@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=f110a2f';
-import { mapKids, mapScalars, conjuncts, free, subst } from '../decorrelate.js?v=f110a2f';
-import { deepRefs, aggRefs, uniqueOnCols, isOneRow, canonExpanded, unwrapRefProject } from './helpers.js?v=f110a2f';
+import * as P from '../../plan.js?v=9c51be1';
+import { mapKids, mapScalars, conjuncts, free, subst } from '../decorrelate.js?v=9c51be1';
+import { deepRefs, aggRefs, uniqueOnCols, isOneRow, canonExpanded, unwrapRefProject } from './helpers.js?v=9c51be1';
 
 export function fuseSiblingJoins(root) {
   const walkScalar = (fn, x) => {

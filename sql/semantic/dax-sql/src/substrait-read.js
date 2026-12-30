@@ -10,8 +10,8 @@
 //
 //   readSubstrait(plan, model, { columns, castOutput }) -> the plan's output relation
 //     columns     the query's columns ({ type }), for castOutput given by type (lower.js)
-import * as P from './plan.js?v=f110a2f';
-import { URN, OPS, FNS, AGGS, WINDOWS, kindOf, sortZero } from './substrait.js?v=f110a2f';
+import * as P from './plan.js?v=9c51be1';
+import { URN, OPS, FNS, AGGS, WINDOWS, kindOf, sortZero } from './substrait.js?v=9c51be1';
 
 const FAMILY = Object.fromEntries(Object.entries(URN).map(([f, u]) => [u, f]));
 FAMILY['extension:dax-sql:duckdb_scalar'] = 'dax';

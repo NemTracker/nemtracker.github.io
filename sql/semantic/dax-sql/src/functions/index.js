@@ -3,16 +3,16 @@
 //   TABLE      functions that return a table
 //   MODIFIERS  what a function means as a filter argument of CALCULATE when that is not a
 //              filter (ALL removes filters, USERELATIONSHIP changes a relationship)
-import * as scalarFns from './scalar.js?v=f110a2f';
-import * as aggregateFns from './aggregate.js?v=f110a2f';
-import * as tableFns from './table.js?v=f110a2f';
-import * as timeFns from './time.js?v=f110a2f';
-import * as windowFns from './window.js?v=f110a2f';
-import * as visualFns from './visual.js?v=f110a2f';
-import * as infoFns from './info.js?v=f110a2f';
-import { duckScalars } from './duck-scalars.js?v=f110a2f';
-import { financial } from './financial.js?v=f110a2f';
-import { statistical, statisticalTables } from './statistical.js?v=f110a2f';
+import * as scalarFns from './scalar.js?v=9c51be1';
+import * as aggregateFns from './aggregate.js?v=9c51be1';
+import * as tableFns from './table.js?v=9c51be1';
+import * as timeFns from './time.js?v=9c51be1';
+import * as windowFns from './window.js?v=9c51be1';
+import * as visualFns from './visual.js?v=9c51be1';
+import * as infoFns from './info.js?v=9c51be1';
+import { duckScalars } from './duck-scalars.js?v=9c51be1';
+import { financial } from './financial.js?v=9c51be1';
+import { statistical, statisticalTables } from './statistical.js?v=9c51be1';
 
 export const SCALAR = new Map(Object.entries({ ...scalarFns.scalar, ...aggregateFns.scalar, ...timeFns.scalar, ...windowFns.scalar, ...visualFns.scalar, ...duckScalars, ...financial, ...statistical }));
 export const SQL_SCALAR = new Map(Object.entries(scalarFns.sqlScalar));

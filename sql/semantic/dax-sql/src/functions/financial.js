@@ -1,5 +1,5 @@
-import * as ir from '../ir.js?v=f110a2f';
-import { semantic } from '../errors.js?v=f110a2f';
+import * as ir from '../ir.js?v=9c51be1';
+import { semantic } from '../errors.js?v=9c51be1';
 
 // SQL argument names, followed by their DAX defaults where optional.
 export const financialArgs = {
