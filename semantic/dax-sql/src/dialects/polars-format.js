@@ -2,8 +2,8 @@
 // projection chains (e.g. SQLBI 21 shrinks from 62 KB to ~5 KB).
 // Uses Polars's printf('%.14e', ...) + DECIMAL(38,n) half-away-from-zero rounding, guarding every
 // CAST / log10 / repeat against eager CASE branch evaluation.
-import { cultureNamed } from '../format.js?v=6338c52';
-import { bindAs } from './arrow-format.js?v=6338c52';
+import { cultureNamed } from '../format.js?v=d21eb6e';
+import { bindAs } from './arrow-format.js?v=d21eb6e';
 
 const q = s => `'${String(s).replace(/'/g, "''")}'`;
 const cat = parts => (parts.length ? (parts.length === 1 ? parts[0] : `(${parts.join(' || ')})`) : "''");

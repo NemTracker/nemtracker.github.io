@@ -1,8 +1,8 @@
-import * as P from '../../plan.js?v=6338c52';
-import { kids, mapKids, mapScalars, scalarsOf, free, refsOf, subst } from '../decorrelate.js?v=6338c52';
-import { text } from '../fuse.js?v=6338c52';
-import { clone } from '../clone.js?v=6338c52';
-import { hasExtraExpr, mapExists } from './helpers.js?v=6338c52';
+import * as P from '../../plan.js?v=d21eb6e';
+import { kids, mapKids, mapScalars, scalarsOf, free, refsOf, subst } from '../decorrelate.js?v=d21eb6e';
+import { text } from '../fuse.js?v=d21eb6e';
+import { clone } from '../clone.js?v=d21eb6e';
+import { hasExtraExpr, mapExists } from './helpers.js?v=d21eb6e';
 
 // --- 5f. Collapse ROLLUP UNION ALL over a shared base aggregate into GROUPING SETS (16, etc.) ---
 // When every branch of a UNION ALL reads the same shared aggregate B (either B directly or an

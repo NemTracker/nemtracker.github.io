@@ -9,10 +9,10 @@
 // The INFO.VIEW functions take no argument and list names instead of IDs; they are the only ones a
 // member of a role may call, and object-level security hides from them what it hides. The others
 // take restrictions: pairs of a column name and a value, rows with that value kept.
-import * as ir from '../ir.js?v=6338c52';
-import { semantic } from '../errors.js?v=6338c52';
-import { parseExpression, parseQuery } from '../parser.js?v=6338c52';
-import { SCALAR, TABLE, MODIFIERS } from './index.js?v=6338c52';
+import * as ir from '../ir.js?v=d21eb6e';
+import { semantic } from '../errors.js?v=d21eb6e';
+import { parseExpression, parseQuery } from '../parser.js?v=d21eb6e';
+import { SCALAR, TABLE, MODIFIERS } from './index.js?v=d21eb6e';
 
 const lc = s => String(s).toLowerCase();
 const ROW_NUMBER = 'RowNumber-2662979B-1795-4F74-8F37-6A1BA8059B61';

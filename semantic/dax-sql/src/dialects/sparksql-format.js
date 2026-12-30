@@ -1,7 +1,7 @@
 // Native FORMAT(number, pattern), FORMAT(date, pattern), and General Number for Spark SQL
 // (tested on LakeSail Sail). Uses Spark SQL's printf('%.14e', ...), DECIMAL(38,n), ANSI TRIM,
 // 3-arg REGEXP_REPLACE ($1), and Java DateTimeFormatter via DATE_FORMAT.
-import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=6338c52';
+import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=d21eb6e';
 
 const q = s => `'${String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 const cat = parts => (parts.length ? (parts.length === 1 ? parts[0] : `CONCAT(${parts.join(', ')})`) : "''");

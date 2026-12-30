@@ -8,16 +8,16 @@
 // aggregates its expressions take for each of its rows, its conditions, and what it outputs.
 // render() makes it a relation: { rel, list }, list the relation's columns that are the
 // table's, in order, as references.
-import * as ir from './ir.js?v=6338c52';
-import * as P from './plan.js?v=6338c52';
-import { Ctx, narrow, EMPTY_CTX } from './context.js?v=6338c52';
-import { DaxError, semantic, unsupported } from './errors.js?v=6338c52';
-import { outputNames, daxName } from './plan-sql.js?v=6338c52';
-import { canon, text } from './passes/fuse.js?v=6338c52';
-import { free, subst, conjuncts, existsOf } from './passes/decorrelate.js?v=6338c52';
-import { belowJoins, belowMappings, scalarReads } from './passes/preaggregate.js?v=6338c52';
-import { clone } from './passes/clone.js?v=6338c52';
-import { orphanHint, relSide } from './model.js?v=6338c52';
+import * as ir from './ir.js?v=d21eb6e';
+import * as P from './plan.js?v=d21eb6e';
+import { Ctx, narrow, EMPTY_CTX } from './context.js?v=d21eb6e';
+import { DaxError, semantic, unsupported } from './errors.js?v=d21eb6e';
+import { outputNames, daxName } from './plan-sql.js?v=d21eb6e';
+import { canon, text } from './passes/fuse.js?v=d21eb6e';
+import { free, subst, conjuncts, existsOf } from './passes/decorrelate.js?v=d21eb6e';
+import { belowJoins, belowMappings, scalarReads } from './passes/preaggregate.js?v=d21eb6e';
+import { clone } from './passes/clone.js?v=d21eb6e';
+import { orphanHint, relSide } from './model.js?v=d21eb6e';
 
 const lc = s => String(s).toLowerCase();
 const withRow = (scope, row, res) => { const s = new Map(scope); s.set(row.id, res); return s; };

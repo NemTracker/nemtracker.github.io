@@ -1,7 +1,7 @@
-import * as P from '../../plan.js?v=6338c52';
-import { mapKids, mapScalars, conjuncts, subst } from '../decorrelate.js?v=6338c52';
-import { canon } from '../fuse.js?v=6338c52';
-import { uniqueOnCols, mapExists } from './helpers.js?v=6338c52';
+import * as P from '../../plan.js?v=d21eb6e';
+import { mapKids, mapScalars, conjuncts, subst } from '../decorrelate.js?v=d21eb6e';
+import { canon } from '../fuse.js?v=d21eb6e';
+import { uniqueOnCols, mapExists } from './helpers.js?v=d21eb6e';
 
 // --- 5e. Collapse self-window join: `L ⟕_{K} γ_{K; MAX(w)}(window(L'))` -> `window(L)` (37, 38) ---
 export function collapseSelfWindow(root) {

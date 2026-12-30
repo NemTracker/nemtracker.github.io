@@ -1,6 +1,6 @@
-import * as ir from '../ir.js?v=6338c52';
-import { semantic } from '../errors.js?v=6338c52';
-import { daxName } from '../plan-sql.js?v=6338c52';
+import * as ir from '../ir.js?v=d21eb6e';
+import { semantic } from '../errors.js?v=d21eb6e';
+import { daxName } from '../plan-sql.js?v=d21eb6e';
 
 const arities = {
   SIN: 1, COS: 1, TAN: 1, ASIN: 1, ACOS: 1, ATAN: 1, COT: 1, ACOT: 1, SINH: 1, COSH: 1, TANH: 1,

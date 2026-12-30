@@ -2,8 +2,8 @@
 // definition is for a relation read in several places). Its read becomes a projection of the
 // relation to the read's columns, which renames.js drops. Reads in an EXISTS' relation count, and
 // are rewritten, as the others.
-import * as P from '../plan.js?v=6338c52';
-import { kids, mapKids, scalarsOf, mapScalars } from './decorrelate.js?v=6338c52';
+import * as P from '../plan.js?v=d21eb6e';
+import { kids, mapKids, scalarsOf, mapScalars } from './decorrelate.js?v=d21eb6e';
 
 export function inline(root) {
   const defs = root.defs ?? [];

@@ -1,9 +1,9 @@
 // Before Fusion discards the distinction between mapping joins and ordinary joins.
-import * as P from '../plan.js?v=6338c52';
-import * as ir from '../ir.js?v=6338c52';
-import { free, subst } from './decorrelate.js?v=6338c52';
-import { text } from './fuse.js?v=6338c52';
-import { clone } from './clone.js?v=6338c52';
+import * as P from '../plan.js?v=d21eb6e';
+import * as ir from '../ir.js?v=d21eb6e';
+import { free, subst } from './decorrelate.js?v=d21eb6e';
+import { text } from './fuse.js?v=d21eb6e';
+import { clone } from './clone.js?v=d21eb6e';
 
 const OVER = { sum: 'sum', min: 'min', max: 'max', count: 'sum', countrows: 'sum' };
 

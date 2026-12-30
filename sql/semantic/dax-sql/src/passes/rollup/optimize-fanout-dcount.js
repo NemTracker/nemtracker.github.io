@@ -1,7 +1,7 @@
-import * as P from '../../plan.js?v=6338c52';
-import { mapKids, mapScalars, free, subst } from '../decorrelate.js?v=6338c52';
-import { clone } from '../clone.js?v=6338c52';
-import { hasExists, hasExtraExpr, INEQ, deepRefs, aggRefs, isNullFlagExpr, uniqueOnCols, mapExists } from './helpers.js?v=6338c52';
+import * as P from '../../plan.js?v=d21eb6e';
+import { mapKids, mapScalars, free, subst } from '../decorrelate.js?v=d21eb6e';
+import { clone } from '../clone.js?v=d21eb6e';
+import { hasExists, hasExtraExpr, INEQ, deepRefs, aggRefs, isNullFlagExpr, uniqueOnCols, mapExists } from './helpers.js?v=d21eb6e';
 
 // Optimize cumulative monotonic `COUNT(DISTINCT k)` over a period-to-date mapping (`d <= max_d(p)` or
 // `d >= min_d(p)`) via `first_seen = γ_{k; MIN/MAX(d)}(σ_{d IS NOT NULL} L)` -> `by_date = γ_{d; COUNT(k), MAX(k IS NULL)}`
