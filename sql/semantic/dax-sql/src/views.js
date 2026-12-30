@@ -33,9 +33,9 @@
 //                      throw CATALOG for it, rewrite does not.
 // Errors are DaxError: SYNTAX for a statement that does not read, CATALOG for a view that is
 // missing (a statement that reads one: SHOW, DESCRIBE, a query) or already there (define).
-import { DaxError } from './errors.js?v=9c51be1';
-import { fromClause, nameParts, spliceStatement, numberMarkers } from './sql.js?v=9c51be1';
-import { checkOptions, input, VIEWS, DEFINE, UPDATE, DROP, NAMES, REWRITE } from './options.js?v=9c51be1';
+import { DaxError } from './errors.js?v=1a1cf51';
+import { fromClause, nameParts, spliceStatement, numberMarkers } from './sql.js?v=1a1cf51';
+import { checkOptions, input, VIEWS, DEFINE, UPDATE, DROP, NAMES, REWRITE } from './options.js?v=1a1cf51';
 
 const lc = s => String(s).toLowerCase();
 const str = s => (s == null ? 'NULL' : `'${String(s).replace(/'/g, "''")}'`);

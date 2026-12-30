@@ -8,13 +8,13 @@
 // with a constant or a function in it is a join: pola-rs/polars#31849). What it writes differently:
 // - ROUND's places a constant; a sum in no order (SUM takes no ORDER BY).
 // What each is for, on the Polars it runs on: conformance/engines/dax-sql-polars/repros.py.
-import { ArrowDialect } from './arrow.js?v=9c51be1';
-import { generalNumber } from './arrow-format.js?v=9c51be1';
-import { formatNumber } from './polars-format.js?v=9c51be1';
-import { polarsMath } from './polars-math.js?v=9c51be1';
-import { LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=9c51be1';
-import { textKey, textMinMax } from './text-key.js?v=9c51be1';
-import { financialSQL, INLINE_FINANCIAL, DATED_FINANCIAL, POLARS_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=9c51be1';
+import { ArrowDialect } from './arrow.js?v=1a1cf51';
+import { generalNumber } from './arrow-format.js?v=1a1cf51';
+import { formatNumber } from './polars-format.js?v=1a1cf51';
+import { polarsMath } from './polars-math.js?v=1a1cf51';
+import { LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=1a1cf51';
+import { textKey, textMinMax } from './text-key.js?v=1a1cf51';
+import { financialSQL, INLINE_FINANCIAL, DATED_FINANCIAL, POLARS_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=1a1cf51';
 
 const FINANCIAL = new Set([...INLINE_FINANCIAL, ...DATED_FINANCIAL, 'XIRR']);
 

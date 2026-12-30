@@ -15,7 +15,7 @@
 // of the summarized table's rows that have the group's values in the columns left alone).
 // Removing columns from a filter (ALL, or a new filter on the same column) drops what it says
 // about them and keeps what it says about the others.
-import { distinct, project, filter as filterRows, scan, itemOf, rowOf, newRow } from './ir.js?v=9c51be1';
+import { distinct, project, filter as filterRows, scan, itemOf, rowOf, newRow } from './ir.js?v=1a1cf51';
 
 export class Ctx {
   constructor(filters = [], mods = null) {

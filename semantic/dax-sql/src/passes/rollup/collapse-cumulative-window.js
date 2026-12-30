@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=9c51be1';
-import { kids, mapKids, mapScalars, scalarsOf, free, existsOf } from '../decorrelate.js?v=9c51be1';
-import { hasExtraExpr, uniqueOnCols, isOneRow, canonExpanded, unwrapRefProject, mapExists } from './helpers.js?v=9c51be1';
+import * as P from '../../plan.js?v=1a1cf51';
+import { kids, mapKids, mapScalars, scalarsOf, free, existsOf } from '../decorrelate.js?v=1a1cf51';
+import { hasExtraExpr, uniqueOnCols, isOneRow, canonExpanded, unwrapRefProject, mapExists } from './helpers.js?v=1a1cf51';
 
 export function collapseCumulativeWindow(root, model) {
   const canonMemo = new WeakMap();

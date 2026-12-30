@@ -1,5 +1,5 @@
-import { mapKids, mapScalars, refsOf } from '../decorrelate.js?v=9c51be1';
-import { hasExists, extractJoinChain, buildJoinChain, mapExists } from './helpers.js?v=9c51be1';
+import { mapKids, mapScalars, refsOf } from '../decorrelate.js?v=1a1cf51';
+import { hasExists, extractJoinChain, buildJoinChain, mapExists } from './helpers.js?v=1a1cf51';
 
 // Canonicalize independent scan-right LEFT JOIN order under aggregate/project nodes so identical
 // star-schema join chains (e.g. Sales ⟕ Date ⟕ Product vs Sales ⟕ Product ⟕ Date) produce the
