@@ -2,13 +2,13 @@
 // boolean type, no NULLS FIRST/LAST, no FILTER on an aggregate, no LIMIT, no LATERAL (APPLY), no
 // recursive CTE, and no aggregate over a subquery; but QUALIFY, ||, double-quoted names, MEDIAN,
 // PERCENTILE_CONT as an aggregate and FORMAT, which SQL Server lacks in part.
-import { Dialect } from './base.js?v=e44b254';
-import { unsupported, semantic } from '../errors.js?v=e44b254';
-import { formatNumber, formatDate } from './tsql-format.js?v=e44b254';
-import { financialSQL } from './tsql-financial.js?v=e44b254';
-import { mathSQL, NAN, over } from './tsql-math.js?v=e44b254';
-import { statisticalSQL, liftStatistical } from './tsql-statistical.js?v=e44b254';
-import { prepareTsql } from './tsql-double.js?v=e44b254';
+import { Dialect } from './base.js?v=6338c52';
+import { unsupported, semantic } from '../errors.js?v=6338c52';
+import { formatNumber, formatDate } from './tsql-format.js?v=6338c52';
+import { financialSQL } from './tsql-financial.js?v=6338c52';
+import { mathSQL, NAN, over } from './tsql-math.js?v=6338c52';
+import { statisticalSQL, liftStatistical } from './tsql-statistical.js?v=6338c52';
+import { prepareTsql } from './tsql-double.js?v=6338c52';
 
 const safePow = (base, exp) => {
   const b = `CAST(${base} AS FLOAT)`, lg = `(${exp}) * LOG(CASE WHEN (${b}) > 0.0 THEN ${b} ELSE 1.0 END)`;

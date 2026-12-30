@@ -1,9 +1,9 @@
 // Aggregates and iterators, CALCULATE, and the functions that ask about the filter context.
 // An aggregate is { k:'agg' } over a table (a scan of the column's table, for SUM(T[c])).
-import * as ir from '../ir.js?v=e44b254';
-import { parseExpression } from '../parser.js?v=e44b254';
-import { semantic } from '../errors.js?v=e44b254';
-import { tableOfRef, wholeCluster } from './table.js?v=e44b254';
+import * as ir from '../ir.js?v=6338c52';
+import { parseExpression } from '../parser.js?v=6338c52';
+import { semantic } from '../errors.js?v=6338c52';
+import { tableOfRef, wholeCluster } from './table.js?v=6338c52';
 
 const lc = s => String(s).toLowerCase();
 const numType = t => (t === 'int' || t === 'decimal' ? t : 'double');

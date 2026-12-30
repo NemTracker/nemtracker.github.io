@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=e44b254';
-import { mapKids, mapScalars, subst } from '../decorrelate.js?v=e44b254';
-import { deepRefs, extractJoinChain, buildJoinChain, matchFdStep, aggRefs, innerJoinKeyCols, mapExists } from './helpers.js?v=e44b254';
+import * as P from '../../plan.js?v=6338c52';
+import { mapKids, mapScalars, subst } from '../decorrelate.js?v=6338c52';
+import { deepRefs, extractJoinChain, buildJoinChain, matchFdStep, aggRefs, innerJoinKeyCols, mapExists } from './helpers.js?v=6338c52';
 
 export function deferFdJoins(root, model) {
   if (!model) return root;

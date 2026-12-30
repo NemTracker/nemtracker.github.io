@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=e44b254';
-import { mapKids, mapScalars, subst } from '../decorrelate.js?v=e44b254';
-import { deepRefs, isOneSideKey, extractJoinChain, matchFdStep, aggRefs, innerJoinKeyCols } from './helpers.js?v=e44b254';
+import * as P from '../../plan.js?v=6338c52';
+import { mapKids, mapScalars, subst } from '../decorrelate.js?v=6338c52';
+import { deepRefs, isOneSideKey, extractJoinChain, matchFdStep, aggRefs, innerJoinKeyCols } from './helpers.js?v=6338c52';
 
 // Defer functionally-dependent dimension attributes (`GROUP BY d.pk, d.attr` over `rawScan ⟕ D`)
 // to a post-aggregate 1-to-1 `LEFT JOIN D` and lift that 1-to-1 lookup above pass-through

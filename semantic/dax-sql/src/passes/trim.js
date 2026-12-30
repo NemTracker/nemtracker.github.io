@@ -6,7 +6,7 @@
 // (they see the scan) and before the plan is written as Substrait (every dialect's SQL reads it).
 // A text value Power BI stores is at most this long: Direct Lake keeps the first 32,764
 // characters of a longer one (Import, 32,766). The same columns are read cut to it.
-import * as P from '../plan.js?v=e44b254';
+import * as P from '../plan.js?v=6338c52';
 
 export const LOAD_TEXT = 32764;
 

@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=e44b254';
-import { mapKids, mapScalars } from '../decorrelate.js?v=e44b254';
-import { hasInequality, DUP_INSENSITIVE } from './helpers.js?v=e44b254';
+import * as P from '../../plan.js?v=6338c52';
+import { mapKids, mapScalars } from '../decorrelate.js?v=6338c52';
+import { hasInequality, DUP_INSENSITIVE } from './helpers.js?v=6338c52';
 
 export function dedupUnderInequalityDcount(root) {
   const canDedup = scan => scan.k === 'scan'
