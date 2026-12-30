@@ -21,10 +21,10 @@
 // =============================================================================
 
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev129.0/+esm";
-import { periodsForRange, attachCached } from "./history.js?v=fabef72";
-import { withViews } from "./views.js?v=fabef72";
-import { serialQueue } from "./queue.js?v=fabef72";
-import { perf, HTTP_TRACE_SHIM } from "../frontend/perflog.js?v=fabef72";
+import { periodsForRange, attachCached } from "./history.js?v=f110a2f";
+import { withViews } from "./views.js?v=f110a2f";
+import { serialQueue } from "./queue.js?v=f110a2f";
+import { perf, HTTP_TRACE_SHIM } from "../frontend/perflog.js?v=f110a2f";
 
 // timeZone: the session's, which CURRENT_DATE follows; the page's to say (none: DuckDB's own).
 export function createDataSource({ onStatus = () => {}, timeZone = null } = {}) {

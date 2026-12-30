@@ -8,7 +8,7 @@
 // DECIMAL as text, the point moved by the exponent: a product of two DECIMALs would keep six
 // decimal places.
 
-import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=fabef72';
+import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=f110a2f';
 
 const cat = parts => (parts.length ? (parts.length === 1 ? parts[0] : `CONCAT(${parts.join(', ')})`) : "''");
 const fl = x => `CAST(${x} AS FLOAT)`;

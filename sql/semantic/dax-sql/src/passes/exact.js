@@ -5,7 +5,7 @@
 // has them added exactly (as decimals, the same in any order: an aggregate's extra.exact, which
 // each dialect writes). One that compares a sum with a constant is left as it is. The relation of
 // an EXISTS is read as any other (a table filter comparing two measures: DuckDB's plan keeps it).
-import { kids, scalarsOf, existsOf } from './decorrelate.js?v=fabef72';
+import { kids, scalarsOf, existsOf } from './decorrelate.js?v=f110a2f';
 
 const COMPARE = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'key']);
 const FLOAT = new Set(['sum', 'avg']);

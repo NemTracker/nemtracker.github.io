@@ -4,9 +4,9 @@
 // columns their ids there, so nothing above it changes. A subtree with a join, a grouping or a
 // distinct in it, and reading no column from outside, is shared; a table or a constant alone
 // is not (reading one is no work).
-import * as P from '../plan.js?v=fabef72';
-import { kids, scalarsOf, mapKids, existsOf } from './decorrelate.js?v=fabef72';
-import { clone } from './clone.js?v=fabef72';
+import * as P from '../plan.js?v=f110a2f';
+import { kids, scalarsOf, mapKids, existsOf } from './decorrelate.js?v=f110a2f';
+import { clone } from './clone.js?v=f110a2f';
 
 export function share(root, options = {}) {
   const tableRows = typeof options?.tableRows === 'function' ? options.tableRows : null;

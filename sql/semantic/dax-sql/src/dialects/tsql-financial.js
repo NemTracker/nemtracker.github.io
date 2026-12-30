@@ -4,7 +4,7 @@
 // aggregate of an expression reading an outer column and its own is refused); a solver's
 // iterations are a fixed number of steps, each a CROSS APPLY. T-SQL's FLOAT has no NaN: the
 // lowest FLOAT stands for one (isnan, tsql.js), the plan reading it as DAX's error.
-import { financialArgs, financialDates } from '../functions/financial.js?v=fabef72';
+import { financialArgs, financialDates } from '../functions/financial.js?v=f110a2f';
 
 export const NAN = 'CAST(-1.7976931348623157E+308 AS FLOAT)';
 const fl = x => `CAST(${x} AS FLOAT)`;
