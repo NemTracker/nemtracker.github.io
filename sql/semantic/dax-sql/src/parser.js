@@ -16,11 +16,11 @@
 //   { kind:'measure'|'column', table, name, e } | { kind:'var'|'table', name, e }
 // and a table WITH VISUAL SHAPE (a visual calculation's) also has
 //   shape: { axes: [{ name, groups: [{ cols, total }], order: [{ col, desc }] }], densify }
-import { lex } from './lexer.js?v=a8ee645';
+import { lex } from './lexer.js?v=297dd16';
 // A FUNCTION parameter's type, subtype and mode words.
 const PARAM_WORDS = new Set(['ANYVAL', 'SCALAR', 'TABLE', 'ANYREF', 'VARIANT', 'INT64', 'DECIMAL', 'DOUBLE', 'STRING', 'DATETIME',
   'BOOLEAN', 'NUMERIC', 'COLUMNREF', 'TABLEREF', 'MEASUREREF', 'CALENDARREF', 'VAL', 'EXPR']);
-import { syntax, unsupported } from './errors.js?v=a8ee645';
+import { syntax, unsupported } from './errors.js?v=297dd16';
 
 // Words that cannot be a bare name. (ASC and DESC can: they are arguments of TOPN, RANKX.)
 const KEYWORDS = new Set(['VAR', 'RETURN', 'EVALUATE', 'DEFINE', 'MEASURE', 'ORDER', 'BY', 'IN', 'NOT', 'START']);

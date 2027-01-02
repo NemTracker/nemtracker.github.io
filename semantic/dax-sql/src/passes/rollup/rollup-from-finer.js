@@ -1,8 +1,8 @@
-import * as P from '../../plan.js?v=a8ee645';
-import { kids, mapKids, mapScalars, scalarsOf, free, subst } from '../decorrelate.js?v=a8ee645';
-import { canon } from '../fuse.js?v=a8ee645';
-import { clone } from '../clone.js?v=a8ee645';
-import { hasWork, hasExtraExpr, deepRefs, isOneSideKey, starShape, isNullFlagExpr, DUP_INSENSITIVE } from './helpers.js?v=a8ee645';
+import * as P from '../../plan.js?v=297dd16';
+import { kids, mapKids, mapScalars, scalarsOf, free, subst } from '../decorrelate.js?v=297dd16';
+import { canon } from '../fuse.js?v=297dd16';
+import { clone } from '../clone.js?v=297dd16';
+import { hasWork, hasExtraExpr, deepRefs, isOneSideKey, starShape, isNullFlagExpr, DUP_INSENSITIVE } from './helpers.js?v=297dd16';
 
 // Canonical lineage signature for an expression reading columns of a starShape (each ref replaced
 // by `table.col` lineage name). Returns null if any ref lacks lineage or reads an unmapped col.

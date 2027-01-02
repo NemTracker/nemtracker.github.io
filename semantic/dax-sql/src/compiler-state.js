@@ -1,9 +1,9 @@
-import { Compiler } from './compiler.js?v=a8ee645';
-import { newRow } from './ir.js?v=a8ee645';
-import { Ctx } from './context.js?v=a8ee645';
-import { parseExpression } from './parser.js?v=a8ee645';
-import { DaxError, semantic } from './errors.js?v=a8ee645';
-import { paddedOf } from './passes/trim.js?v=a8ee645';
+import { Compiler } from './compiler.js?v=297dd16';
+import { newRow } from './ir.js?v=297dd16';
+import { Ctx } from './context.js?v=297dd16';
+import { parseExpression } from './parser.js?v=297dd16';
+import { DaxError, semantic } from './errors.js?v=297dd16';
+import { paddedOf } from './passes/trim.js?v=297dd16';
 
 // Calculated objects, role predicates and cached SQL all belong to one snapshot.
 export function compilerState(model, options) {

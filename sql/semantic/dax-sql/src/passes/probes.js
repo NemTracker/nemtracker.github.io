@@ -2,9 +2,9 @@
 // semi-joins (EXISTS predicates and selective INNER JOINs) and rewrites them using host-supplied
 // probe results (exact key lists or numeric/date min-max ranges). Pure relational algebra: every
 // rewrite uses plain plan operators (in, eq, isnull, cmp, false) and round-trips through Substrait.
-import * as P from '../plan.js?v=a8ee645';
-import { kids, mapKids, scalarsOf, conjuncts, refsOf, free } from './decorrelate.js?v=a8ee645';
-import { prune } from './prune.js?v=a8ee645';
+import * as P from '../plan.js?v=297dd16';
+import { kids, mapKids, scalarsOf, conjuncts, refsOf, free } from './decorrelate.js?v=297dd16';
+import { prune } from './prune.js?v=297dd16';
 
 const SUPPORTED_TYPES = new Set(['int', 'double', 'decimal', 'string', 'datetime', 'date', 'bool']);
 // Range pruning (x >= min AND x <= max) is sound only on binary-ordered numeric/date types,

@@ -1,7 +1,7 @@
-import * as P from '../../plan.js?v=a8ee645';
-import { kids, mapKids, mapScalars, scalarsOf, free, subst } from '../decorrelate.js?v=a8ee645';
-import { clone } from '../clone.js?v=a8ee645';
-import { hasExists, hasExtraExpr, deepRefs, isOneSideKey } from './helpers.js?v=a8ee645';
+import * as P from '../../plan.js?v=297dd16';
+import { kids, mapKids, mapScalars, scalarsOf, free, subst } from '../decorrelate.js?v=297dd16';
+import { clone } from '../clone.js?v=297dd16';
+import { hasExists, hasExtraExpr, deepRefs, isOneSideKey } from './helpers.js?v=297dd16';
 
 function matchBinaryScanJoin(r, model) {
   if (r.k !== 'join' || (r.kind !== 'left' && r.kind !== 'inner') || r.left.k !== 'scan' || r.right.k !== 'scan') return null;

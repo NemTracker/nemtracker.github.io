@@ -1,7 +1,7 @@
 // FLOAT cannot carry NaN or infinity. Evaluate their consumers before SQL turns a
 // zero denominator into NULL, without reserving any finite number as a sentinel.
-import * as P from '../plan.js?v=a8ee645';
-import { mapKids, mapScalars } from '../passes/decorrelate.js?v=a8ee645';
+import * as P from '../plan.js?v=297dd16';
+import { mapKids, mapScalars } from '../passes/decorrelate.js?v=297dd16';
 
 const compare = new Map([
   ['eq', (a, b) => a === b], ['ne', (a, b) => a !== b],

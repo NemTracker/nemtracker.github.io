@@ -5,7 +5,7 @@
 // 15 significant digits first (printf %.14e), then half away from zero at the decimal places
 // the pattern shows, in DECIMAL arithmetic, so 1.005 with "0.00" is "1.01".
 
-import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=a8ee645';
+import { cultureNamed, generalDateOf, dateFormat } from '../format.js?v=297dd16';
 
 const q = s => `'${String(s).replace(/'/g, "''")}'`;
 const bind = (name, value, body) => `[${body} FOR ${name} IN [${value}]][1]`;

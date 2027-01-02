@@ -1,7 +1,7 @@
-import * as P from '../../plan.js?v=a8ee645';
-import { kids, mapKids, mapScalars, scalarsOf, conjuncts, existsOf } from '../decorrelate.js?v=a8ee645';
-import { canon } from '../fuse.js?v=a8ee645';
-import { clone } from '../clone.js?v=a8ee645';
+import * as P from '../../plan.js?v=297dd16';
+import { kids, mapKids, mapScalars, scalarsOf, conjuncts, existsOf } from '../decorrelate.js?v=297dd16';
+import { canon } from '../fuse.js?v=297dd16';
+import { clone } from '../clone.js?v=297dd16';
 
 export const hasWorkMemo = new WeakMap();
 

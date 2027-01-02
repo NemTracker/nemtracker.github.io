@@ -2,13 +2,13 @@
 // (planSql { unnest: true }) using standard Spark SQL syntax (backtick identifiers, STRING/DOUBLE,
 // <=>, TRY_CAST, TRY_DIVIDE, RLIKE, 3-arg REGEXP_REPLACE with $1, DATE_ADD/ADD_MONTHS/LAST_DAY/
 // DATEDIFF, RANGE/SEQUENCE/TRANSFORM/AGGREGATE, and native FORMAT via PRINTF/DATE_FORMAT).
-import { Dialect } from './base.js?v=a8ee645';
-import { KEEP_UPPER } from './arrow.js?v=a8ee645';
-import { polarsMath } from './polars-math.js?v=a8ee645';
-import { LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=a8ee645';
-import { textKey, textMinMax } from './text-key.js?v=a8ee645';
-import { financialSQL, INLINE_FINANCIAL, DATED_SIMPLE_FINANCIAL, SPARK_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=a8ee645';
-import { formatNumber, formatDate, sparkGeneralNumber, sparkGeneralDate } from './sparksql-format.js?v=a8ee645';
+import { Dialect } from './base.js?v=297dd16';
+import { KEEP_UPPER } from './arrow.js?v=297dd16';
+import { polarsMath } from './polars-math.js?v=297dd16';
+import { LIFT_STATISTICAL, polarsStatisticalSQL, liftPolarsStatistical } from './polars-statistical.js?v=297dd16';
+import { textKey, textMinMax } from './text-key.js?v=297dd16';
+import { financialSQL, INLINE_FINANCIAL, DATED_SIMPLE_FINANCIAL, SPARK_DATES, LIFT_FINANCIAL } from './duckdb-financial.js?v=297dd16';
+import { formatNumber, formatDate, sparkGeneralNumber, sparkGeneralDate } from './sparksql-format.js?v=297dd16';
 
 const FINANCIAL = new Set([...INLINE_FINANCIAL, ...DATED_SIMPLE_FINANCIAL, 'VDB', 'COUPDAYBS', 'PRICE', 'YIELD', 'DURATION', 'MDURATION', 'ACCRINT', 'ODDFPRICE', 'ODDFYIELD', 'ODDLPRICE', 'ODDLYIELD', 'XNPV', 'XIRR']);
 

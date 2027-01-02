@@ -15,9 +15,9 @@
 //   - as a filter, the result replaces the filters on every column a calendar of the table
 //     tags, and (but for DATEADD and SAMEPERIODLASTYEAR) on the calendar's time-related ones;
 //     the table's other columns keep theirs.
-import * as ir from '../ir.js?v=a8ee645';
-import { Ctx } from '../context.js?v=a8ee645';
-import { semantic } from '../errors.js?v=a8ee645';
+import * as ir from '../ir.js?v=297dd16';
+import { Ctx } from '../context.js?v=297dd16';
+import { semantic } from '../errors.js?v=297dd16';
 
 const COMPLETE = { date: 'date', dayOfYear: 'date', dayOfQuarter: 'date', dayOfMonth: 'date', dayOfWeek: 'date',
   week: 'week', weekOfYear: 'week', weekOfQuarter: 'week', weekOfMonth: 'week',

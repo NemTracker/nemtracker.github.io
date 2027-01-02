@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=a8ee645';
-import { mapKids, mapScalars, subst } from '../decorrelate.js?v=a8ee645';
-import { hasExists, hasExtraExpr, deepRefs, extractJoinChain, matchFdStep, isNullFlagExpr, mapExists } from './helpers.js?v=a8ee645';
+import * as P from '../../plan.js?v=297dd16';
+import { mapKids, mapScalars, subst } from '../decorrelate.js?v=297dd16';
+import { hasExists, hasExtraExpr, deepRefs, extractJoinChain, matchFdStep, isNullFlagExpr, mapExists } from './helpers.js?v=297dd16';
 
 // Push `SELECT DISTINCT fk FROM base` below a many-to-one LEFT JOIN chain when the aggregate
 // only computes `COUNT(DISTINCT fk)` (+ optional `MAX(isNull(fk))`) and reads no other column of
