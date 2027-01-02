@@ -1,6 +1,6 @@
-import * as P from '../../plan.js?v=1a1cf51';
-import { mapKids, mapScalars, subst } from '../decorrelate.js?v=1a1cf51';
-import { hasExtraExpr, deepRefs, isOneSideKey, aggRefs, mapExists } from './helpers.js?v=1a1cf51';
+import * as P from '../../plan.js?v=a8ee645';
+import { mapKids, mapScalars, subst } from '../decorrelate.js?v=a8ee645';
+import { hasExtraExpr, deepRefs, isOneSideKey, aggRefs, mapExists } from './helpers.js?v=a8ee645';
 
 // Strip redundant identity self-join on a dimension's unique PK (`(L ⋈_{d1.pk = fk} σ?(D)) ⋈_{d1.pk = d2.pk} D`
 // where d2 only outputs d2.pk) and redundant `d1.pk IS NOT NULL` under `INNER JOIN ON d1.pk = fk`.

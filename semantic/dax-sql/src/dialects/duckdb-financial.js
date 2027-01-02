@@ -1,4 +1,4 @@
-import { financialArgs, financialDates } from '../functions/financial.js?v=1a1cf51';
+import { financialArgs, financialDates } from '../functions/financial.js?v=a8ee645';
 
 const truncNum = x => (D.spark ? `CAST(CAST(${x} AS BIGINT) AS DOUBLE)` : `trunc(${x})`);
 const bigint = x => (D.spark ? `CAST(${x} AS BIGINT)` : `CAST(trunc(${x}) AS BIGINT)`);

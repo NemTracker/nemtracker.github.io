@@ -8,9 +8,9 @@
 // (0.2 s was 4). A scalar subquery in the scan's own filter mostly stays with the scan; a bounded
 // scan read more than once, what that sharing needs, is one definition of its own, MATERIALIZED,
 // which DuckDB takes apart no further.
-import * as P from '../plan.js?v=1a1cf51';
-import { kids, mapKids, scalarsOf, conjuncts, refsOf } from '../passes/decorrelate.js?v=1a1cf51';
-import { canon, text } from '../passes/fuse.js?v=1a1cf51';
+import * as P from '../plan.js?v=a8ee645';
+import { kids, mapKids, scalarsOf, conjuncts, refsOf } from '../passes/decorrelate.js?v=a8ee645';
+import { canon, text } from '../passes/fuse.js?v=a8ee645';
 
 const COMPARES = new Set(['eq', 'lt', 'le', 'gt', 'ge']);
 const TYPES = new Set(['date', 'datetime', 'int']);

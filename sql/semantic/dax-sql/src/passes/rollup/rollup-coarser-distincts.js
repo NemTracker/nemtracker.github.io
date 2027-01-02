@@ -1,8 +1,8 @@
-import * as P from '../../plan.js?v=1a1cf51';
-import { kids, mapKids, mapScalars, scalarsOf, free, existsOf } from '../decorrelate.js?v=1a1cf51';
-import { canon } from '../fuse.js?v=1a1cf51';
-import { clone } from '../clone.js?v=1a1cf51';
-import { hasWork, isOneSideKey, starShape } from './helpers.js?v=1a1cf51';
+import * as P from '../../plan.js?v=a8ee645';
+import { kids, mapKids, mapScalars, scalarsOf, free, existsOf } from '../decorrelate.js?v=a8ee645';
+import { canon } from '../fuse.js?v=a8ee645';
+import { clone } from '../clone.js?v=a8ee645';
+import { hasWork, isOneSideKey, starShape } from './helpers.js?v=a8ee645';
 
 // --- 3b. Roll up coarser DISTINCT(G) from closed finer DISTINCT(G ∪ X) / GROUP BY(G ∪ X) ---
 // Eliminates redundant full fact scans when a query computes overlapping DISTINCT projections over
